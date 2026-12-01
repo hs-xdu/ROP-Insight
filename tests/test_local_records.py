@@ -131,3 +131,59 @@ def test_missing_database_does_not_silently_rebuild_existing_records(saved_input
     assert not database.exists()
     backup.rename(database)
     assert LocalRecords(store.root).verify_record(snapshot.run.run_id)
+
+
+def test_report_attachment_keeps_winning_pointer_on_registration_race(saved_input, qapp, monkeypatch):
+    import rop_insight.services.local_records as service
+
+    store, case, snapshot = saved_input
+    row = store.save_record(case, snapshot)
+    winner = build_report(snapshot, case=case)
+    contender = build_report(snapshot, case=case)
+    export = service.export_report_bundle
+    winner_dir = None
+
+    def simulate_other_process_attachment(report, parent):
+        nonlocal winner_dir
+        winner_dir = export(winner, parent)
+        relative = (winner_dir / 'report.pdf').relative_to(store.root).as_posix()
+        digest = service._hash(winner_dir / 'report_manifest.json')
+        with store._db(True) as db:
+            db.execute('UPDATE analysis_records SET report_path=?,report_sha256=? WHERE record_id=?',
+                       (relative, digest, row['record_id']))
+        return export(report, parent)
+
+    monkeypatch.setattr(service, 'export_report_bundle', simulate_other_process_attachment)
+    result = store.save_record(case, snapshot, contender)
+    assert (store.root / result['report_path']).parent == winner_dir
+    assert list(winner_dir.parent.iterdir()) == [winner_dir]
+    assert service._json(winner_dir / 'report.json')['report_id'] == winner.data['report_id']
+
+
+def test_case_context_is_checked_before_attaching_report(saved_input):
+    store, case, snapshot = saved_input
+    wrong = store.create_case('WRONG')
+    with pytest.raises(ValueError, match='报告病例'):
+        store.save_record(case, snapshot, build_report(snapshot, case=wrong))
+    assert store.get_record(snapshot.run.run_id) is None
+
+
+@pytest.mark.parametrize('suffix, format_name, saved_suffix', [
+    ('jfif', 'JPEG', 'jpg'), ('bmp', 'BMP', 'bmp'), ('tif', 'TIFF', 'tiff'), ('webp', 'WEBP', 'webp'),
+])
+def test_additional_image_formats_preserve_original_and_restore(
+        saved_input, image_file, suffix, format_name, saved_suffix):
+    from rop_insight.services.record_history import load_analysis
+
+    store, case, snapshot = saved_input
+    original = image_file('fundus.' + suffix, 23, 17, format_name)
+    raw = original.read_bytes()
+    context = ImageContext.from_document(ImageLoader().load(original))
+    run = replace(snapshot.run, image_id=context.image_id)
+    archived = store.save_record(case, ExportSnapshot.capture(context, run))
+    stored = store.root / archived['image_path']
+    assert stored.name == 'original.' + saved_suffix and stored.read_bytes() == raw
+    original.unlink()
+    restored = load_analysis(store.root, archived['record_id'])
+    assert restored['image'] == context.image
+    assert restored['data']['image']['format'] == format_name

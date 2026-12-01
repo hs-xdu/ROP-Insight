@@ -82,6 +82,22 @@ def _save_png(image, path):
         raise OSError('PNG 读回验证失败')
 
 
+def draw_structure_overlay(image, layers):
+    """Compose existing aligned, indexed masks in the established P4 colors."""
+    canvas = image.convertToFormat(QImage.Format.Format_RGB32)
+    painter = QPainter(canvas)
+    try:
+        painter.setOpacity(.5)
+        for name, color in (('ridge', '#fb7185'), ('vessel', '#22d3ee')):
+            if name in layers:
+                layer = layers[name].copy()
+                layer.setColorTable([0, QColor(color).rgba()])
+                painter.drawImage(0, 0, layer)
+    finally:
+        painter.end()
+    return canvas
+
+
 def export_bundle(snapshot, parent):
     # Recapture so direct construction cannot bypass lifecycle validation.
     snapshot = ExportSnapshot.capture(snapshot.context, snapshot.run)
@@ -128,19 +144,9 @@ def export_bundle(snapshot, parent):
             modules[name] = entry
         visualization = None
         if masks:
-            canvas = context.image.convertToFormat(QImage.Format.Format_RGB32)
-            painter = QPainter(canvas)
-            try:
-                painter.setOpacity(.5)
-                for name, color in (('ridge', '#fb7185'), ('vessel', '#22d3ee')):
-                    if name not in masks:
-                        continue
-                    mask = masks[name]
-                    layer = QImage(mask.pixels, mask.width, mask.height, mask.width, QImage.Format.Format_Indexed8).copy()
-                    layer.setColorTable([0, QColor(color).rgba()])
-                    painter.drawImage(0, 0, layer)
-            finally:
-                painter.end()
+            layers = {name: QImage(mask.pixels, mask.width, mask.height, mask.width,
+                                   QImage.Format.Format_Indexed8) for name, mask in masks.items()}
+            canvas = draw_structure_overlay(context.image, layers)
             visualization = 'analysis_overlay.png'
             _save_png(canvas, staging / visualization)
             artifact(staging / visualization, 'analysis_visualization', width=canvas.width(),height=canvas.height(),

@@ -1,4 +1,4 @@
-"""Map one completed analysis to factual report data; no inference or binning."""
+"""Map one completed analysis to immutable report data; no inference."""
 
 from copy import deepcopy
 import hashlib
@@ -6,20 +6,23 @@ import json
 import math
 from uuid import uuid4
 from rop_insight import __version__
-from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QSize, Qt
+from PyQt6.QtGui import QColor, QImage
 
 from rop_insight.models.analysis_result import timestamp
 from rop_insight.models.report import ReportDocument
-from rop_insight.services.result_exporter import ExportSnapshot, portable, pixel_hash, VALUE_FIELDS, CLASSES
+from rop_insight.services.result_exporter import ExportSnapshot, portable, pixel_hash, VALUE_FIELDS, CLASSES, draw_structure_overlay
 from rop_insight.inference.svm_backend import FEATURES
 from rop_insight.services.build_info import code_identity
-from rop_insight.services.feature_descriptions import describe_features
+from rop_insight.services.feature_descriptions import describe_signed_features, summarize_morphology
 
-TEMPLATE_VERSION = 'p5-factual-2'
+TEMPLATE_VERSION = 'p5-signed-3'
+CLINICAL_LIMITATION = ('统计位置仅表示与本研究参考样本的相对比较。报告用于研究性辅助分析，'
+                       '请结合原始眼底图像人工复核，不作为临床分期或诊断依据。')
 METRIC_NAMES = {'fractal_dimension':'分形维数 FD','vessel_area_density_fov':'血管密度 VD',
     'sliding_window_max_density_gradient':'最大局部密度变化','T3':'血管迂曲度 T3','B3':'血管分支 B3',
     'ridge_area_ratio_fov':'Ridge面积比例','ridge_solidity':'Ridge实心度',
-    'ridge_outer_vessel_density':'Ridge外环血管密度','ridge_max_radius_ratio':'Ridge最大径向位置','S_median':'S_median'}
+    'ridge_outer_vessel_density':'Ridge外环血管密度','ridge_max_radius_ratio':'Ridge最大径向位置','S_median':'连续严重程度评分'}
 MODULE_NAMES = {'ridge':'Ridge结构','vessel':'Vessel结构','staging':'A6分期',
                 'quantification':'结构量化与评分','auxiliary':'SVM辅助分类'}
 STATES = {'success':'成功','failed':'失败','skipped':'跳过','cancelled':'已取消',
@@ -71,8 +74,72 @@ def snapshot_result(snapshot):
         rgb_pixel_sha256=pixel_hash(context.image)),run={key:getattr(run,key) for key in RUN_FIELDS},modules=modules)
 
 
-def build_report(snapshot):
-    return report_from_result(snapshot_result(snapshot))
+def _project_score(score, feature, module_reason):
+    """Keep validated point estimates separate from interval availability."""
+    median = score.get('median')
+    valid = (score.get('status') == 'available' and finite(median)
+             and feature['status'] == 'available' and feature['value'] == median)
+    lo, hi, width = (score.get(k) for k in ('lower', 'upper', 'ci95_width'))
+    interval_valid = (valid and score.get('interval_status', 'available') == 'available'
+                      and all(finite(x) for x in (lo, hi, width))
+                      and lo <= median <= hi
+                      and math.isclose(width, hi - lo, abs_tol=1e-9))
+    return dict(
+        status='available' if valid else 'unavailable',
+        reason=None if valid else (score.get('reason') or module_reason
+                                   or '评分缺失、无效或与S_median不一致'),
+        median=median if valid else None,
+        interval_status='available' if interval_valid else 'unavailable',
+        interval_reason=None if interval_valid else (score.get('interval_reason')
+                                                     or (score.get('reason') if valid else None)
+                                                     or '原因未记录'),
+        lower=lo if interval_valid else None, upper=hi if interval_valid else None,
+        ci95_width=width if interval_valid else None, valid_segments=score.get('valid_segments'),
+        posterior_sha256=score.get('posterior_sha256'))
+
+
+def build_report(snapshot, *, case=None):
+    return with_report_case(report_from_result(snapshot_result(snapshot)), case)
+
+
+def report_preview_images(snapshot, report):
+    """Create transient sized previews from the report's own analysis snapshot."""
+    data = report.data
+    source = data['source']
+    if (source['run']['run_id'] != snapshot.run.run_id
+            or source['image']['image_id'] != snapshot.context.image_id
+            or source['image']['file_sha256'] != snapshot.context.file_sha256):
+        raise ValueError('预览图像与报告来源不一致')
+    original = snapshot.context.image
+    size = original.size().scaled(QSize(320, 215), Qt.AspectRatioMode.KeepAspectRatio)
+    size = size.expandedTo(QSize(1, 1))
+    preview = original.scaled(size, transformMode=Qt.TransformationMode.SmoothTransformation)
+    accepted = {item['name'] for item in data['structures'] if item['status'] == 'available'}
+    layers = {}
+    for module in snapshot.run.modules.values():
+        if module.state == 'success' and module.output:
+            for mask in module.output.masks:
+                if mask.structure in accepted:
+                    layer = QImage(mask.pixels, mask.width, mask.height, mask.width, QImage.Format.Format_Indexed8)
+                    layer.setColorTable([QColor('black').rgba(), QColor('white').rgba()])
+                    layers[mask.structure] = layer.scaled(size).copy()
+    images = dict(original=preview, **layers)
+    if layers:
+        images['overlay'] = draw_structure_overlay(preview, layers)
+    return images
+
+
+def with_report_case(report, case):
+    if case is None:
+        return report
+    data = report.data
+    context = {key: case[key] for key in ('case_id', 'case_code', 'eye', 'exam_date')}
+    if data.get('case') == context:
+        return report
+    if data.get('case') is not None:
+        raise ValueError('报告已关联其他病例')
+    data.update(case=context, report_id=str(uuid4()))
+    return ReportDocument(json.dumps(data, ensure_ascii=False, allow_nan=False, sort_keys=True))
 
 
 def report_from_result(result, *, report_id=None, generated_at=None):
@@ -102,7 +169,10 @@ def report_from_result(result, *, report_id=None, generated_at=None):
     def reason(item):
         state=item.get('state')
         if state=='success':return '未提供有效输出'
-        return STATES.get(state,'未配置或未提供')+'；错误码：'+str(item.get('error',{}).get('code') or '无')
+        error=item.get('error', {})
+        message=error.get('message')
+        label=STATES.get(state,'未配置或未提供')+'；错误码：'+str(error.get('code') or '无')
+        return label+'；'+message if isinstance(message,str) and message else label
 
     staging=module('a6_shenzhen','staging')
     classification=staging.get('deep_classification',{}) if staging.get('state')=='success' else {}
@@ -127,14 +197,18 @@ def report_from_result(result, *, report_id=None, generated_at=None):
                 ('原指标缺失、非有限或未通过质量规则' if quant.get('state')=='success' else reason(quant))),
             unit='无量纲' if name=='T1' else metric.get('unit','未提供'),
             grid=1024 if name=='T1' else metric.get('grid')))
-    score=values.get('score',{})
-    valid_score=(score.get('status')=='available' and all(finite(score.get(k)) for k in ('median','lower','upper','ci95_width'))
-        and score['lower']<=score['median']<=score['upper'] and math.isclose(score['ci95_width'],score['upper']-score['lower'],abs_tol=1e-9))
-    if valid_score and features[-1]['value']!=score['median']:valid_score=False
-    scoring=dict(status='available' if valid_score else 'unavailable',
-        reason=None if valid_score else (score.get('reason') or '评分缺失、无效或与S_median不一致'),
-        **{key:score.get(key) if valid_score else None for key in ('median','lower','upper','ci95_width')},
-        valid_segments=score.get('valid_segments'),posterior_sha256=score.get('posterior_sha256'))
+    score_feature = next(item for item in features if item['key'] == 'S_median')
+    scoring = _project_score(values.get('score', {}), score_feature,
+                             reason(quant) if quant.get('state') != 'success' else None)
+    if scoring['status'] != 'available':
+        score_feature.update(value=None, status='unavailable', reason=scoring['reason'])
+    descriptions = describe_signed_features(features, source, score_projection=scoring)
+    descriptions['format'] = 'signed-feature-text-v1'
+    for item in descriptions['items']:
+        item['text'] = (item['text']
+                        .replace('深圳—西京研究参考样本分布', '本研究参考样本分布')
+                        .replace('深圳—西京研究参考样本', '本研究参考样本'))
+    morphology = summarize_morphology(descriptions['items'])
     auxiliary=module('chapter5_svm','auxiliary')
     svm=auxiliary.get('values',{}).get('auxiliary_classification',{}) if auxiliary.get('state')=='success' else {}
     valid_svm=(svm.get('status')=='available' and svm.get('prediction') in CLASSES
@@ -157,6 +231,7 @@ def report_from_result(result, *, report_id=None, generated_at=None):
         '自动Ridge仍暂缓；用户导入Mask的质量和对齐会影响后续结果。']
     if run['status']!='success':limitations.append('本次分析'+STATES.get(run['status'],run['status'])+'，报告包含未完成模块，不能视为完整分析。')
     if any(f['status']!='available' for f in features):limitations.append('存在不可用特征；未提供的值不解释为0、正常或中等。')
+    limitations.append(CLINICAL_LIMITATION)
     revision,dirty=code_identity()
     software_version=__version__
     data=dict(report_schema_version=1,template_version=TEMPLATE_VERSION,report_id=report_id or str(uuid4()),
@@ -164,5 +239,5 @@ def report_from_result(result, *, report_id=None, generated_at=None):
                        pyqt=PYQT_VERSION_STR,qt=QT_VERSION_STR),
         generated_at=generated_at or timestamp(),source_snapshot_sha256=hashlib.sha256(canonical.encode('utf-8')).hexdigest(),
         source=source,a6=a6,structures=structures,features=features,score=scoring,svm=svm_result,limitations=limitations,
-        feature_descriptions=describe_features(features))
+        feature_descriptions=descriptions, morphology=morphology)
     return ReportDocument(json.dumps(data,ensure_ascii=False,allow_nan=False,sort_keys=True))

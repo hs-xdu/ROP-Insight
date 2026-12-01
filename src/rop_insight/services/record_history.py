@@ -1,23 +1,42 @@
 """Read-only history queries for the simplified two-table library."""
 from pathlib import Path
 import sqlite3
+from rop_insight.services.report_exporter import publish_external_file
 from rop_insight.services.local_records import LocalRecords,_safe,_hash,_json
 
 STATES={'success':'成功','partial_success':'部分成功','failed':'失败','cancelled':'已取消'}
 EYES={'left':'左眼','right':'右眼','unspecified':'未指定'}
+REPORT_FORMATS = {
+    'PDF (*.pdf)': 'report.pdf',
+    '简要正文 (*.txt)': 'report_summary.txt',
+    '详细正文 (*.txt)': 'report_detail.txt',
+    'HTML (*.html)': 'report.html',
+    'JSON (*.json)': 'report.json',
+}
+CASE_PAGE_SIZE = 100
 
 
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():raise InterruptedError('历史读取已取消')
 
 
-def query_records(root,code='',cancel=None):
-    store=LocalRecords(root,create=False)
+def query_records(root, code='', cancel=None, *, case_id=None, offset=0):
+    store = LocalRecords(root, create=False)
+    page_size = CASE_PAGE_SIZE if case_id is not None else 1000
+    case = None
     with store._db() as db:
-        rows=[dict(row) for row in db.execute('''SELECT r.*,c.case_code,c.eye,c.exam_date FROM analysis_records r
-            JOIN cases c ON c.case_id=r.case_id WHERE instr(c.code_key,?)>0
-            ORDER BY r.created_at DESC,r.record_id DESC LIMIT 1001''',(code.strip().casefold(),))]
-    more=len(rows)>1000;rows=rows[:1000]
+        if case_id is not None:
+            stored = db.execute('SELECT case_id,case_code,eye,exam_date FROM cases WHERE case_id=?',
+                                (case_id,)).fetchone()
+            if stored is None:
+                raise ValueError('病例不属于当前资料库')
+            case = dict(stored)
+        condition, value = ('r.case_id=?', case_id) if case else ('instr(c.code_key,?)>0', code.strip().casefold())
+        rows = [dict(row) for row in db.execute(f"""SELECT r.*,c.case_code,c.eye,c.exam_date FROM analysis_records r
+            JOIN cases c ON c.case_id=r.case_id WHERE {condition}
+            ORDER BY r.created_at DESC,r.record_id DESC LIMIT ? OFFSET ?""", (value, page_size+1, offset))]
+    more = len(rows) > page_size
+    rows = rows[:page_size]
     for row in rows:
         check_cancel(cancel)
         row.update(prediction='不可用',analysis_time=row['created_at'],issue='')
@@ -37,17 +56,22 @@ def query_records(root,code='',cancel=None):
                 _classification(classes[0]);row['prediction']=classes[0]['prediction']
         except InterruptedError:raise
         except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError):row['issue']='记录文件异常，打开时查看原因';row['prediction']='不可用'
-    rows.sort(key=lambda row:(row['analysis_time'],row['record_id']),reverse=True)
-    return dict(rows=rows,more=more)
+    if case_id is None:
+        rows.sort(key=lambda row:(row['analysis_time'],row['record_id']),reverse=True)
+    return dict(rows=rows,more=more,case=case)
 
 
 def history_job(job,cancel=None):
     try:
         check_cancel(cancel)
-        if job['kind']=='list':result=query_records(job['root'],job.get('code',''),cancel)
+        if job['kind']=='list':
+            result = query_records(job['root'], job.get('code',''), cancel,
+                                   case_id=job.get('case_id'), offset=job.get('offset', 0))
         elif job['kind']=='analysis':result=load_analysis(job['root'],job['record_id'],cancel)
         elif job['kind']=='report':result=load_report(job['root'],job['record_id'],cancel)
         elif job['kind']=='export_pdf':result=export_saved_pdf(job['root'],job['record_id'],job['destination'],cancel)
+        elif job['kind']=='export_report':
+            result = export_saved_report(job['root'], job['record_id'], job['artifact'], job['destination'], cancel)
         else:raise ValueError('未知历史操作')
         return dict(ok=True,kind=job['kind'],root=job['root'],code=job.get('code',''),record_id=job.get('record_id'),result=result)
     except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError,RecursionError) as error:
@@ -166,7 +190,7 @@ def load_analysis(root,record_id,cancel=None):
     return dict(row=row,case=identity['case'],image=image,run=run,data=data)
 
 
-def load_report(root,record_id,cancel=None):
+def _report_artifacts(root, record_id, cancel):
     store=LocalRecords(root,create=False);row=store.get_record(record_id)
     if row is None:raise ValueError('记录不存在')
     if not row['report_path']:return None
@@ -179,22 +203,47 @@ def load_report(root,record_id,cancel=None):
     manifest=_json(folder/'report_manifest.json')
     required={'report.pdf','report_detail.txt','report.json'}
     if not required.issubset(manifest['artifacts']) or pdf_path.name!='report.pdf':raise ValueError('报告清单缺少必要文件')
-    detail=_read_bytes(_safe(folder,'report_detail.txt'),manifest['artifacts']['report_detail.txt']['sha256'],cancel,4*1024*1024).decode('utf-8')
-    pdf=_read_bytes(pdf_path,manifest['artifacts']['report.pdf']['sha256'],cancel)
-    return dict(text=detail,pdf=pdf,report_id=manifest['report_id'])
+    return folder, manifest
+
+
+def load_report(root,record_id,cancel=None):
+    saved = _report_artifacts(root, record_id, cancel)
+    if saved is None:
+        return None
+    folder, manifest = saved
+
+    def read(name):
+        limit = 64*1024*1024 if name == 'report.pdf' else 4*1024*1024
+        return _read_bytes(_safe(folder, name), manifest['artifacts'][name]['sha256'], cancel, limit)
+
+    summary = read('report_summary.txt').decode('utf-8') if 'report_summary.txt' in manifest['artifacts'] else None
+    return dict(text=read('report_detail.txt').decode('utf-8'), summary=summary,
+                pdf=read('report.pdf'), report_id=manifest['report_id'])
+
+
+def export_saved_report(root, record_id, artifact, destination, cancel=None):
+    import os
+    if artifact not in REPORT_FORMATS.values():
+        raise ValueError('不支持的报告文件格式')
+    if Path(destination).suffix.lower() != Path(artifact).suffix:
+        raise ValueError('文件扩展名与选定格式不一致')
+    saved = _report_artifacts(root, record_id, cancel)
+    if saved is None:
+        raise ValueError('未归档报告')
+    folder, manifest = saved
+    if artifact not in manifest['artifacts']:
+        raise ValueError('原报告未保存所选格式')
+    expected = manifest['artifacts'][artifact]['sha256']
+    content = _read_bytes(_safe(folder, artifact), expected, cancel)
+    with publish_external_file(destination) as candidate:
+        with candidate.open('xb') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _hash(candidate, cancel) != expected:
+            raise ValueError('报告副本校验失败')
+    return str(destination)
 
 
 def export_saved_pdf(root,record_id,destination,cancel=None):
-    import hashlib,os
-    report=load_report(root,record_id,cancel)
-    if report is None:raise ValueError('未生成报告')
-    path=Path(destination)
-    created=False
-    try:
-        with path.open('xb') as stream:
-            created=True;check_cancel(cancel);stream.write(report['pdf']);stream.flush();os.fsync(stream.fileno())
-        if _hash(path,cancel)!=hashlib.sha256(report['pdf']).hexdigest():raise ValueError('PDF副本校验失败')
-        return str(path)
-    except BaseException:
-        if created:path.unlink(missing_ok=True)
-        raise
+    return export_saved_report(root, record_id, 'report.pdf', destination, cancel)

@@ -39,7 +39,7 @@ def test_sidebar_geometry_survives_repeated_long_names(window, qtbot, image_file
     controls = (window.import_button, window.clear_button,
                 window.analyze_button, window.cancel_analysis_button)
     QApplication.processEvents()
-    initial = [(button.x(), button.width(), button.height()) for button in controls]
+    initial = window.workspace.sizes()
     names = ["short.png", "1区2期_20240273-20240807_OS_" + "189fc1ef-4309-40c4-9d3e-670baf29e855" + ".png",
              "a" * 150 + ".png", "short-again.png"]
     for name in names:
@@ -47,27 +47,39 @@ def test_sidebar_geometry_survives_repeated_long_names(window, qtbot, image_file
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, p=path: (str(p), ""))
         qtbot.mouseClick(window.import_button, Qt.MouseButton.LeftButton)
         QApplication.processEvents()
-        assert sidebar.width() == 250
+        assert window.workspace.sizes() == initial
         assert scroll.horizontalScrollBar().maximum() == 0
-        assert [(b.x(), b.width(), b.height()) for b in controls] == initial
         assert window.name_label.text() == name
         assert window.name_label.toolTip() == str(path.resolve())
-        assert window.name_label.width() <= sidebar.width() - 36
+        assert window.name_label.width() <= sidebar.width()
         assert window.name_label.height() >= window.name_label.heightForWidth(window.name_label.width())
         for button in controls:
-            assert button.geometry().right() < sidebar.width()
+            assert window.rect().contains(button.mapTo(window, button.rect().bottomRight()))
     window.clear_image()
     QApplication.processEvents()
-    assert [(b.x(), b.width(), b.height()) for b in controls] == initial
+    assert window.workspace.sizes() == initial
 
 
 def test_long_analysis_error_does_not_widen_sidebar(window):
     from PyQt6.QtWidgets import QScrollArea
     scroll = window.findChild(QScrollArea)
+    initial = window.workspace.sizes()
     window.analysis_label.setText("模块异常：" + "very_long_model_identifier_" * 12)
     QApplication.processEvents()
-    assert scroll.widget().width() == 250
-    assert window.analyze_button.geometry().right() < 250
+    assert window.workspace.sizes() == initial
+    assert scroll.horizontalScrollBar().maximum() == 0
+
+
+def test_resize_result_panel_and_disclose_metrics(window, qtbot):
+    before = window.workspace.sizes()
+    window.workspace.setSizes([before[0] - 80, before[1] + 80])
+    assert window.workspace.sizes()[1] > before[1]
+    panel = window.result_panel
+    assert not panel.metrics_label.isVisible()
+    qtbot.mouseClick(panel.metrics_toggle, Qt.MouseButton.LeftButton)
+    assert panel.metrics_label.isVisible()
+    assert window.workspace.widget(0).isAncestorOf(panel.mode)
+    assert window.workspace.widget(1).isAncestorOf(panel.prediction)
 
 
 @pytest.mark.parametrize("width,height", [(1400, 600), (600, 1400)])
@@ -176,3 +188,20 @@ def test_zoom_wheel_limits_and_pan(window, image_file, qtbot):
     view.zoom(1e-20)
     assert view.scale_factor == pytest.approx(view.min_scale)
     assert window.document.image.cacheKey() == original_pixels
+
+
+def test_long_module_failure_keeps_canvas_and_error_details(window):
+    from rop_insight.models.analysis_result import AnalysisRun, ModuleError, ModuleResult
+    window.resize(800, 560)
+    QApplication.processEvents()
+    initial_height = window.view.height()
+    reason = "检查失败，请核对文件。" * 200
+    failure = ModuleResult("ridge", "failed", error=ModuleError("input", reason))
+    run = AnalysisRun("run", "image", None, {"ridge": failure}, status="failed")
+    window.analysis.current_run = run
+    window._update_analysis()
+    window.result_panel.show_run(run)
+    QApplication.processEvents()
+    assert window.view.height() >= initial_height - 40
+    assert "分析失败" in window.analysis_label.text()
+    assert reason in window.result_panel.status.text()

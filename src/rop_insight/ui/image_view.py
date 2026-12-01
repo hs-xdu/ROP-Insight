@@ -135,5 +135,5 @@ class ImageView(QGraphicsView):
             painter.resetTransform()
             painter.setPen(Qt.GlobalColor.lightGray)
             painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter,
-                             "尚未导入图像\n\n点击左侧「导入图像」开始查看")
+                             "尚未导入图像\n\n点击「导入图像」开始查看")
             painter.restore()

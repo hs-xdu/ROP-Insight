@@ -102,3 +102,61 @@ def test_close_waits_for_record_save(qtbot,workbench,monkeypatch):
     window.close();assert window._closing and window.isVisible()
     release.set();qtbot.waitUntil(lambda:not window.records_worker.busy,timeout=5000)
     assert not window.isVisible() and store.get_record(run.run_id)
+
+
+def test_temporary_preview_can_bind_once_and_refresh_case_archive(qtbot, workbench, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    window, store, case = workbench
+    other = store.create_case('UI-001-extra', 'right')
+    window.apply_case(store.root, None)
+    run = analyze(qtbot, window)
+    report = window.preview_report()
+    original = report.report.data
+    assert report.save_button.text() == '关联病例后保存'
+    assert 'case' not in original
+    assert store.get_record(run.run_id) is None
+
+    monkeypatch.setattr(QMessageBox, 'exec', lambda _: QMessageBox.StandardButton.Cancel)
+    report.save_button.click()
+    selector = window.case_dialog
+    qtbot.waitUntil(lambda: not selector.worker.busy)
+    selector.apply()
+    assert store.get_record(run.run_id) is None
+    assert window.run_cases[run.run_id][1] is None
+
+    monkeypatch.setattr(QMessageBox, 'exec', lambda _: QMessageBox.StandardButton.Yes)
+    report.save_button.click()
+    selector = window.case_dialog
+    qtbot.waitUntil(lambda: not selector.worker.busy)
+    with qtbot.waitSignal(window.records_worker.finished, timeout=10000):
+        selector.apply()
+    archived = report.report.data
+    assert archived['case']['case_code'] == case['case_code']
+    assert archived['report_id'] != original['report_id']
+    assert archived['source_snapshot_sha256'] == original['source_snapshot_sha256']
+    assert archived['feature_descriptions'] == original['feature_descriptions']
+    assert report.archive_status.text() == '已保存到病例档案'
+    assert not report.save_button.isEnabled()
+    assert window.preview_report().report.data == archived
+
+    original_path = store.get_record(run.run_id)['report_path']
+    save(qtbot, window)
+    assert store.get_record(run.run_id)['report_path'] == original_path
+    assert list((store.root / original_path).parent.parent.iterdir()) == [(store.root / original_path).parent]
+    window.apply_case(store.root, other)
+    assert not window.save_record() and not report.save_button.isEnabled()
+    assert store.get_record(run.run_id)['case_id'] == case['case_id']
+    report.close()
+
+    selector = window.choose_case()
+    qtbot.waitUntil(lambda: not selector.worker.busy)
+    selector.existing.setCurrentIndex(0)
+    selector.archive_button.click()
+    history = window.history_dialog
+    qtbot.waitUntil(lambda: not history.worker.busy)
+    assert history.case_id == case['case_id'] and history.table.rowCount() == 1
+    assert history.table.item(0, 6).text() == '已归档'
+    assert window.current_case == other
+    history.close()
+    selector.close()

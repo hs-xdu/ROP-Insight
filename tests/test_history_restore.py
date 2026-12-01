@@ -59,10 +59,11 @@ def test_history_ui_restores_layers_probabilities_features_and_clears_selection(
     qtbot.waitUntil(lambda:not window.worker.busy,timeout=5000)
     assert window.view.item is not None and set(window.view.mask_items)=={'ridge','vessel'}
     assert 'Stage 3' in window.panel.prediction.text()
-    assert '1.4321' in window.panel.metrics_label.text() and '1.123456789' in window.t1.text()
+    assert '1.4321' in window.panel.metrics_label.text() and 'T1：1.123456789 无量纲' in window.panel.metrics_label.text()
     assert '0.8' in window.panel.score_label.text() and 'Stage 1' in window.panel.auxiliary_label.text()
     assert 'fixture-v1' in window.details.toPlainText()
-    assert window.panel.status.height()>=len(window.panel.status.text().splitlines())*window.panel.status.fontMetrics().height()
+    required_height = len(window.panel.status.text().splitlines()) * window.panel.status.fontMetrics().height()
+    qtbot.waitUntil(lambda: window.panel.status.height() >= required_height)
     window.panel.mode.setCurrentIndex(window.panel.mode.findData('overlay'))
     assert window.view.overlay_items['ridge'].isVisible()
     window.search.setText('no-match');assert window.view.item is None
@@ -145,12 +146,14 @@ def test_late_restore_for_another_selection_is_discarded(qtbot,rich_saved):
     store,case,snapshot,row=rich_saved
     second=store.save_record(case,ExportSnapshot.capture(snapshot.context,replace(snapshot.run,run_id=str(uuid4()))))
     window=HistoryWindow(store.root);qtbot.addWidget(window);window.show()
-    qtbot.waitUntil(lambda:not window.worker.busy,timeout=5000)
+    qtbot.waitUntil(lambda: window.table.rowCount() == 2 and not window.worker.busy, timeout=5000)
     entered=Event();release=Event()
     def blocked(job,cancel):
         entered.set();assert release.wait(3);return history_job(job,cancel)
     window.worker.job=blocked
-    window.table.selectRow(0);window.open_selected('analysis');qtbot.waitUntil(entered.is_set,timeout=3000)
+    window.table.selectRow(0)
+    assert window.open_selected('analysis')
+    qtbot.waitUntil(entered.is_set,timeout=3000)
     window.table.selectRow(1);release.set();qtbot.waitUntil(lambda:not window.worker.busy,timeout=5000)
     assert window.view.item is None and '选择已变化' in window.status.text()
     window.close()
@@ -189,3 +192,124 @@ def test_invalid_saved_contracts_rejected_even_with_matching_file_hashes(rich_sa
     manifest_path.write_text(json.dumps(manifest),encoding='utf-8')
     with store._db(True) as db:db.execute('UPDATE analysis_records SET manifest_sha256=? WHERE record_id=?',(hashlib.sha256(manifest_path.read_bytes()).hexdigest(),row['record_id']))
     with pytest.raises(ValueError):load_analysis(store.root,row['record_id'])
+
+
+def test_mixed_legacy_and_signed_history_uses_saved_bytes(rich_saved, tmp_path, monkeypatch):
+    from rop_insight.models.report import ReportDocument
+    from rop_insight.services import feature_descriptions, report_builder, report_exporter
+    store, case, snapshot, row = rich_saved
+    # A synthetic v1 report with the legacy three-item payload and score shape.
+    old = build_report(snapshot).data
+    old['template_version'] = 'p5-factual-2'
+    old['feature_descriptions'] = feature_descriptions.describe_features(old['features'])
+    for key in ('interval_status', 'interval_reason'):
+        old['score'].pop(key)
+    old['limitations'] = [x for x in old['limitations'] if x != report_builder.CLINICAL_LIMITATION]
+    old_row = store.save_record(case, snapshot, ReportDocument(json.dumps(old)))
+    new_snapshot = ExportSnapshot.capture(snapshot.context, replace(snapshot.run, run_id=str(uuid4())))
+    new_row = store.save_record(case, new_snapshot, build_report(new_snapshot))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('history tried to regenerate a saved report')
+
+    monkeypatch.setattr(report_builder, 'report_from_result', forbidden)
+    monkeypatch.setattr(report_builder, 'describe_signed_features', forbidden)
+    monkeypatch.setattr(report_exporter, 'export_report_bundle', forbidden)
+    for i, (entry, expected) in enumerate(((old_row, '重合指标分项说明'), (new_row, '血管结构量化结果'))):
+        pdf_path = store.root / entry['report_path']
+        originals = {p: p.read_bytes() for p in pdf_path.parent.iterdir()}
+        result = store.root / entry['result_path']
+        source = result.read_bytes()
+        loaded = load_report(store.root, entry['record_id'])
+        assert loaded['text'] == originals[pdf_path.parent/'report_detail.txt'].decode('utf8')
+        assert expected in loaded['text']
+        destination = tmp_path/f'history-{i}.pdf'
+        export_saved_pdf(store.root, entry['record_id'], destination)
+        assert destination.read_bytes() == loaded['pdf'] == originals[pdf_path]
+        assert {p: p.read_bytes() for p in pdf_path.parent.iterdir()} == originals
+        assert result.read_bytes() == source
+
+
+def test_preview_background_export_and_history_share_one_report(qtbot, rich_saved, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog
+    from rop_insight.services import report_builder
+    from rop_insight.ui.main_window import MainWindow
+
+    store, case, snapshot, row = rich_saved
+    result_path = store.root / row['result_path']
+    original_result = result_path.read_bytes()
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.apply_case(store.root, case)
+    window.run_cases[snapshot.run.run_id] = (str(store.root), case)
+    window.analysis.context = snapshot.context
+    window.analysis.current_run = snapshot.run
+    window._update_analysis()
+
+    window.report_button.click()
+    dialog = window.report_dialog
+    assert dialog.isVisible()
+    report = dialog.report.data
+    assert len(report['feature_descriptions']['items']) == 11
+    assert not report['feature_descriptions']['grading_applied']
+    assert '血管结构量化结果' in dialog.browsers[1].toPlainText()
+
+    def unexpected_rebuild(*args, **kwargs):
+        pytest.fail('export, save or history rebuilt the preview report')
+
+    monkeypatch.setattr(report_builder, 'report_from_result', unexpected_rebuild)
+    output = tmp_path / 'single.json'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(output), 'JSON (*.json)'))
+    with qtbot.waitSignal(window.report_exporter.finished, timeout=10000):
+        dialog.export_button.click()
+    assert dialog.status.text().startswith('已导出到外部位置')
+    assert json.loads(output.read_text(encoding='utf-8')) == report
+    assert list(tmp_path.glob('rop-report-*')) == []
+    assert load_report(store.root, row['record_id']) is None
+
+    assert dialog.save_button.isEnabled()
+    with qtbot.waitSignal(window.records_worker.finished, timeout=10000):
+        dialog.save_button.click()
+    assert dialog.archive_status.text() == '已保存到病例档案'
+    dialog.close()
+    assert '分析记录已保存（含报告）' in window.statusBar().currentMessage()
+    row, = query_records(store.root)['rows']
+    saved = load_report(store.root, row['record_id'])
+    from rop_insight.services.report_template import render_text
+    assert saved['text'].replace('\r\n', '\n') == render_text(dialog.report)
+    assert 'ROP-DEMO' in saved['text'] and saved['summary']
+
+    window.history_button.click()
+    history = window.history_dialog
+    qtbot.waitUntil(lambda: not history.worker.busy, timeout=5000)
+    history.table.selectRow(0)
+    with qtbot.waitSignal(history.worker.finished, timeout=5000):
+        history.report_button.click()
+    assert history.report_dialog.pdf.pageCount() > 0
+    destination = tmp_path / 'history-copy.pdf'
+    with qtbot.waitSignal(history.worker.finished, timeout=5000):
+        assert history.open_selected('export_pdf', str(destination))
+    assert destination.read_bytes() == saved['pdf']
+    assert result_path.read_bytes() == original_result
+    assert window.analysis.current_run is snapshot.run
+    history.close()
+    window.close()
+
+
+def test_saved_report_artifacts_copy_exact_bytes_and_guard_managed_paths(rich_saved, tmp_path):
+    from rop_insight.services.record_history import export_saved_report
+
+    store, case, snapshot, _ = rich_saved
+    saved = store.save_record(case, snapshot, build_report(snapshot, case=case))
+    folder = (store.root / saved['report_path']).parent
+    for filename in ('report.pdf', 'report_summary.txt', 'report_detail.txt', 'report.html', 'report.json'):
+        destination = tmp_path / filename
+        export_saved_report(store.root, saved['record_id'], filename, destination)
+        assert destination.read_bytes() == (folder / filename).read_bytes()
+        with pytest.raises(FileExistsError):
+            export_saved_report(store.root, saved['record_id'], filename, destination)
+    with pytest.raises(ValueError, match='以外'):
+        export_saved_report(store.root, saved['record_id'], 'report.pdf', folder / 'copy.pdf')
+    with pytest.raises(ValueError, match='格式'):
+        export_saved_report(store.root, saved['record_id'], '../original.png', tmp_path / 'original.png')

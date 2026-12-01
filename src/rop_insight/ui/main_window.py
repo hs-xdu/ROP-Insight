@@ -6,11 +6,11 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSlot
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QVBoxLayout, QWidget, QScrollArea, QLayout, QSizePolicy,
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QVBoxLayout, QWidget, QScrollArea, QSplitter, QSizePolicy,
 )
 
-from rop_insight.services.image_loader import ImageLoader, ImageLoadError
+from rop_insight.services.image_loader import FUNDUS_IMAGE_FILTER, ImageLoader, ImageLoadError
 from rop_insight.ui.image_view import ImageView
 from rop_insight.services.analysis_controller import AnalysisController
 from rop_insight.services.analysis_config import ConfigError
@@ -18,8 +18,8 @@ from rop_insight.ui.result_panel import ResultPanel
 from rop_insight.inference.imported_ridge import load_ridge
 from rop_insight.services.result_exporter import ExportSnapshot, ExportError
 from rop_insight.services.export_controller import ExportController
-from rop_insight.services.report_builder import build_report
-from rop_insight.services.report_exporter import export_report_bundle
+from rop_insight.services.report_builder import build_report, report_preview_images, with_report_case
+from rop_insight.services.report_exporter import export_report_file
 from rop_insight.ui.report_dialog import ReportDialog
 from rop_insight.ui.case_selector import CaseSelector
 from rop_insight.ui.record_history import HistoryWindow
@@ -42,13 +42,14 @@ class MainWindow(QMainWindow):
         self.state = LoadState.EMPTY
         self.analysis = controller if controller is not None else AnalysisController(parent=self)
         self.exporter = ExportController(self)
-        self.report_exporter = ExportController(self,job=export_report_bundle)
+        self.report_exporter = ExportController(self,job=export_report_file)
         self.report_dialog = None
         self.library_root = None
         self.current_case = None
         self.case_dialog = None
         self.history_dialog = None
         self.run_cases = {}
+        self.archived_report = None
         self.records_worker = ExportController(self,job=record_job)
         self.records_worker.changed.connect(self._update_analysis)
         self.records_worker.finished.connect(self._record_saved)
@@ -60,40 +61,47 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(800, 560)
         root = QWidget()
         self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(24, 20, 24, 12)
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        nav = QFrame()
+        nav.setObjectName("navigation")
+        rail = QVBoxLayout(nav)
+        rail.setContentsMargins(10, 18, 10, 12)
+        brand = QLabel("ROP-Insight")
+        brand.setObjectName("brand")
+        rail.addWidget(brand)
+        active = QLabel("图像分析")
+        active.setObjectName("activePage")
+        rail.addWidget(active)
+        shell.addWidget(nav)
+        layout = QVBoxLayout()
+        layout.setContentsMargins(12, 10, 12, 8)
+        shell.addLayout(layout, 1)
         header = QHBoxLayout()
-        title = QLabel("ROP-Insight")
-        title.setObjectName("brand")
-        header.addWidget(title)
-        header.addWidget(QLabel("眼底图像工作台"))
+        header.addWidget(QLabel("眼底图像分析工作台", objectName="heading"))
         header.addStretch()
-        header.addWidget(QLabel("本地研究原型 · 手动 Ridge"))
+        header.addWidget(QLabel("研究原型 · 本地运行"))
         layout.addLayout(header)
-        body = QHBoxLayout()
-        body.setSpacing(20)
-        layout.addLayout(body, 1)
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(250)
-        side = QVBoxLayout(sidebar)
-        # Content may grow vertically, but long filenames must never widen the panel.
-        side.setSizeConstraints(QLayout.SizeConstraint.SetNoConstraint,
-                                QLayout.SizeConstraint.SetMinimumSize)
-        side.setContentsMargins(18, 22, 18, 22)
-        side.setSpacing(14)
-        side.addWidget(QLabel("图像管理"))
+        toolbar = QHBoxLayout()
+        self.workspace = QSplitter(Qt.Orientation.Horizontal)
+        self.workspace.setChildrenCollapsible(False)
+        viewer = QWidget()
+        viewer_column = QVBoxLayout(viewer)
+        viewer_column.setContentsMargins(0, 0, 0, 0)
+        self.workspace.addWidget(viewer)
+        results = QWidget()
+        side = QVBoxLayout(results)
+        side.addWidget(QLabel("分析结果", objectName="heading"))
         self.import_button = QPushButton("导入图像")
         self.import_button.setObjectName("primary")
         self.import_button.clicked.connect(self.choose_image)
-        side.addWidget(self.import_button)
-        side.addWidget(QLabel("支持 JPG / JPEG / PNG"))
+        toolbar.addWidget(self.import_button)
         self.clear_button = QPushButton("清除图像")
         self.clear_button.clicked.connect(self.clear_image)
-        side.addWidget(self.clear_button)
+
         self.ridge_button = QPushButton("导入已有 Ridge Mask")
         self.ridge_button.clicked.connect(self.choose_ridge)
-        side.addWidget(self.ridge_button)
+        toolbar.addWidget(self.ridge_button)
         self.analyze_button = QPushButton("开始分析")
         self.cancel_analysis_button = QPushButton("取消分析")
         self.export_button = QPushButton("导出分析结果")
@@ -104,25 +112,30 @@ class MainWindow(QMainWindow):
         self.analysis_label.setWordWrap(True)
         self.analysis_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.analysis_label.setTextFormat(Qt.TextFormat.PlainText)
-        side.addWidget(self.analyze_button)
-        side.addWidget(self.cancel_analysis_button)
-        side.addWidget(self.export_button)
-        side.addWidget(self.report_button)
+        toolbar.addWidget(self.analyze_button)
+        toolbar.addWidget(self.cancel_analysis_button)
+        rail.addWidget(self.report_button)
         self.case_button = QPushButton("病例与资料库")
         self.case_button.clicked.connect(self.choose_case)
-        side.addWidget(self.case_button)
+        rail.insertWidget(2, self.case_button)
         self.case_label = QLabel("临时分析 · 未选择病例")
         self.case_label.setTextFormat(Qt.TextFormat.PlainText)
         self.case_label.setWordWrap(True)
         self.case_label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
-        side.addWidget(self.case_label)
+        layout.addWidget(self.case_label)
+        layout.addLayout(toolbar)
+        layout.addWidget(self.workspace, 1)
         self.save_record_button = QPushButton("保存分析记录")
         self.save_record_button.clicked.connect(self.save_record)
-        side.addWidget(self.save_record_button)
         self.history_button = QPushButton("历史分析记录")
         self.history_button.clicked.connect(self.open_history)
-        side.addWidget(self.history_button)
-        side.addWidget(self.analysis_label)
+        rail.insertWidget(3, self.history_button)
+        rail.addStretch()
+        footer = QHBoxLayout()
+        footer.addWidget(self.analysis_label, 1)
+        footer.addWidget(self.export_button)
+        footer.addWidget(self.save_record_button)
+        layout.addLayout(footer)
         self.analyze_button.clicked.connect(self.start_analysis)
         self.cancel_analysis_button.clicked.connect(self.analysis.cancel)
         self.analysis.changed.connect(self._update_analysis)
@@ -131,8 +144,8 @@ class MainWindow(QMainWindow):
         self.report_exporter.changed.connect(self._update_analysis)
         self.report_exporter.finished.connect(self._report_export_finished)
         self.analysis.idle.connect(self._analysis_idle)
-        self.result_panel = ResultPanel()
-        side.addWidget(self.result_panel)
+        self.result_panel = ResultPanel(viewer_column)
+        side.insertWidget(1, self.result_panel)
         self.result_panel.layers_changed.connect(self._change_layers)
         self.analysis.result_changed.connect(self._show_results)
         side.addSpacing(12)
@@ -153,17 +166,16 @@ class MainWindow(QMainWindow):
         hint = QLabel("滚轮缩放 · 按住鼠标左键拖动\n点击「适应窗口」查看完整图像")
         hint.setWordWrap(True)
         side.addWidget(hint)
-        sidebar_scroll = QScrollArea()
-        sidebar_scroll.setWidgetResizable(True)
-        sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        sidebar_scroll.setFixedWidth(270)
-        sidebar_scroll.setWidget(sidebar)
-        body.addWidget(sidebar_scroll)
-        viewer_column = QVBoxLayout()
-        body.addLayout(viewer_column, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(196)
+        scroll.setWidget(results)
+        self.workspace.addWidget(scroll)
+        self.workspace.setStretchFactor(0, 2)
+        self.workspace.setStretchFactor(1, 1)
+        self.workspace.setSizes([660, 310])
         controls = QHBoxLayout()
-        controls.addWidget(QLabel("原始图像"))
+        controls.addWidget(self.clear_button)
         controls.addStretch()
         self.zoom_label = QLabel("—")
         controls.addWidget(self.zoom_label)
@@ -175,7 +187,7 @@ class MainWindow(QMainWindow):
         viewer_column.addLayout(controls)
         self.view = ImageView()
         self.view.setObjectName("imageView")
-        viewer_column.addWidget(self.view, 1)
+        viewer_column.insertWidget(0, self.view, 1)
         self.error_label = QLabel()
         self.error_label.setObjectName("error")
         self.error_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -195,21 +207,23 @@ class MainWindow(QMainWindow):
         self._update_analysis()
         self.statusBar().showMessage("未加载 · 请选择一张眼底图像")
         self.setStyleSheet("""
-            QMainWindow, QWidget { background: #f3f6fa; color: #334155;
-                font-family: 'Microsoft YaHei UI'; font-size: 13px; }
-            QLabel#brand { font-size: 25px; font-weight: 700; color: #0f766e; }
-            QFrame#sidebar { background: white; border-radius: 12px; }
-            QFrame#sidebar QLabel { background: transparent; }
-            QLabel#value { color: #0f172a; font-weight: 600; }
-            QPushButton { background: white; border: 1px solid #cbd5e1;
-                border-radius: 6px; padding: 9px 13px; }
-            QPushButton:hover { background: #e2e8f0; }
-            QPushButton:disabled { color: #94a3b8; border-color: #e2e8f0; }
-            QPushButton#primary { background: #0f766e; color: white; border: none; }
-            QPushButton#primary:hover { background: #115e59; }
-            QGraphicsView#imageView { background: #101b2a; border-radius: 10px; }
-            QLabel#error { background: #fff1f2; color: #be123c; padding: 12px; }
-            QStatusBar { background: #f3f6fa; color: #64748b; }
+            QWidget { color: #172e50; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
+            QMainWindow, QDialog { background: #f3f6fa; }
+            QFrame#navigation { background: #192f50; }
+            QLabel#brand { color: white; font-weight: bold; font-size: 19px; padding: 8px 2px; }
+            QLabel#activePage, QFrame#navigation QPushButton { padding: 9px; text-align: left; }
+            QLabel#activePage { color: white; background: #325a90; border-radius: 5px; }
+            QLabel#heading, QLabel#prediction { color: #193d71; font-size: 17px; font-weight: bold; }
+            QPushButton, QComboBox, QLineEdit { background: white; border: 1px solid #bdcce0;
+                border-radius: 5px; padding: 6px; }
+            QPushButton:hover { background: #e6effb; }
+            QPushButton#primary:enabled { background: #255fa9; color: white; }
+            QPushButton:disabled { color: #69798c; background: #edf0f5; }
+            QPushButton:focus { border: 2px solid #447acc; }
+            QScrollArea, QTextBrowser, QTableWidget { background: white; border: 1px solid #cedae9; }
+            QSplitter::handle { background: #cedae9; width: 5px; }
+            QGraphicsView { background: #111c28; }
+            QLabel#error { background: #fff1f2; color: #962442; padding: 6px; }
         """)
 
     def _update_controls(self):
@@ -223,7 +237,7 @@ class MainWindow(QMainWindow):
         start = str(self.document.path.parent) if self.document else ""
         path, _ = QFileDialog.getOpenFileName(
             self, "选择眼底图像", start,
-            "眼底图像 (*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG)")
+            FUNDUS_IMAGE_FILTER)
         if path:
             self.load_image(path)
 
@@ -285,27 +299,124 @@ class MainWindow(QMainWindow):
             self.export_results(parent)
 
     def preview_report(self):
-        if self.analysis.busy or self.report_exporter.busy or self._closing:
+        if self.analysis.busy or self.report_exporter.busy or self.records_worker.busy or self._closing:
             return None
         try:
-            report=build_report(ExportSnapshot.capture(self.analysis.context,self.analysis.current_run))
-        except (ExportError,ValueError) as exc:
-            self.error_label.setText(f"报告生成失败：{exc}");self.error_label.show()
+            snapshot = ExportSnapshot.capture(self.analysis.context, self.analysis.current_run)
+            binding = self.run_cases.get(snapshot.run.run_id)
+            report = self._preview_for(snapshot.run)
+            images = None
+            if report is None:
+                report = build_report(snapshot, case=binding[1] if binding else None)
+                images = report_preview_images(snapshot, report)
+        except (ExportError, ValueError) as exc:
+            self.error_label.setText(f"报告生成失败：{exc}")
+            self.error_label.show()
             return None
         self.error_label.hide()
         if self.report_dialog is None:
-            self.report_dialog=ReportDialog(report,self.report_exporter,self.export_report,self)
-        else:self.report_dialog.set_report(report)
-        self.report_dialog.show();self.report_dialog.raise_()
+            self.report_dialog = ReportDialog(report, self.report_exporter, self.export_report, self, images=images)
+            self.report_dialog.save_button.clicked.connect(self.save_report_to_archive)
+        else:
+            self.report_dialog.set_report(report, images=images)
+        self._update_report_archive()
+        self.report_dialog.show()
+        self.report_dialog.raise_()
         return self.report_dialog
 
-    def export_report(self,report,parent):
-        if self.report_exporter.busy or self.records_worker.busy or self._closing:return False
-        return self.report_exporter.start(report,parent)
+    def _preview_for(self, run):
+        if self.report_dialog is None or run is None or self.analysis.context is None:
+            return None
+        report = self.report_dialog.report
+        source = report.data['source']
+        if source['run']['run_id'] == run.run_id and source['image']['image_id'] == self.analysis.context.image_id:
+            return report
+        return None
 
-    def _report_export_finished(self,path,error):
-        self.statusBar().showMessage(error if error else f"PDF报告已导出 · {path}")
-        if self._closing and not self.analysis.busy and not self.exporter.busy and not self._records_busy():self.close()
+    def _update_report_archive(self):
+        dialog = self.report_dialog
+        if dialog is None:
+            return
+        run = self.analysis.current_run
+        if self._preview_for(run) is None:
+            dialog.save_button.setEnabled(False)
+            return
+        binding = self.run_cases.get(run.run_id)
+        ready = not (self.analysis.busy or self.report_exporter.busy or self._records_busy() or self._closing)
+        saved = self.archived_report
+        if saved and saved[0] == run.run_id:
+            if saved[1] == dialog.report.data['report_id']:
+                dialog.archive_status.setText('已保存到病例档案')
+            else:
+                dialog.archive_status.setText('本次分析已有归档报告，可在病例档案查看原报告。')
+            ready = False
+        elif not binding:
+            dialog.archive_status.setText('当前分析未建立可保存的病例关联。')
+            ready = False
+        elif binding[1] is None:
+            dialog.archive_status.setText('临时分析，可选择病例后保存本次结果。')
+        elif binding != (self.library_root, self.current_case):
+            dialog.archive_status.setText('请切回本次分析所属病例后保存。')
+            ready = False
+        else:
+            dialog.archive_status.setText('将报告和分析资料保存到当前病例档案。')
+        dialog.save_button.setText('关联病例后保存' if binding and binding[1] is None else '保存到病例档案')
+        dialog.save_button.setEnabled(ready)
+
+    def save_report_to_archive(self):
+        run = self.analysis.current_run
+        report = self._preview_for(run)
+        if report is None or not self.report_dialog.save_button.isEnabled():
+            return False
+        binding = self.run_cases[run.run_id]
+        if binding[1] is not None:
+            return self.save_record()
+        original_selection = (self.library_root, deepcopy(self.current_case))
+        selector = self._case_selector()
+        selector.temporary.hide()
+        selector.archive_button.hide()
+        selector.setWindowTitle('选择本次分析所属病例')
+        self.report_dialog.archive_status.setText('请选择病例，确认后保存。')
+
+        def confirm(root, case):
+            if not case or not self._can_bind_report(run, report, original_selection):
+                return
+            box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setWindowTitle('确认病例关联')
+            box.setText(f"将分析 {run.run_id} 保存到病例 {case['case_code']}？关联后不能改挂。")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if box.exec() != QMessageBox.StandardButton.Yes or not self._can_bind_report(run, report, original_selection):
+                return
+            case = deepcopy(case)
+            attached = with_report_case(report, case)
+            self.run_cases[run.run_id] = (root, case)
+            if self.apply_case(root, case):
+                self.report_dialog.set_report(attached)
+                self._update_analysis()
+                self.save_record()
+
+        selector.selected.connect(confirm)
+        selector.show()
+        return True
+
+    def _can_bind_report(self, run, report, selection):
+        binding = self.run_cases.get(run.run_id)
+        return (self.analysis.current_run is run and self._preview_for(run) is report
+                and self.report_dialog.isVisible() and binding is not None and binding[1] is None
+                and (self.library_root, self.current_case) == selection
+                and not (self.analysis.busy or self.records_worker.busy or self.report_exporter.busy or self._closing))
+
+    def export_report(self, report, request):
+        if self.report_exporter.busy or self.records_worker.busy or self._closing:
+            return False
+        return self.report_exporter.start(report, request)
+
+    def _report_export_finished(self, path, error):
+        self.statusBar().showMessage(error if error else f"已导出到外部位置 · {path}")
+        if self._closing and not self.analysis.busy and not self.exporter.busy and not self._records_busy():
+            self.close()
 
     def export_results(self, parent):
         if self.exporter.busy or self.analysis.busy or self._closing:
@@ -354,62 +465,105 @@ class MainWindow(QMainWindow):
         return self.records_worker.busy or (self.case_dialog is not None and self.case_dialog.worker.busy) or (self.history_dialog is not None and self.history_dialog.worker.busy)
 
     def open_history(self):
-        if self._closing:return None
+        return self._open_history(self.library_root)
+
+    def open_case_archive(self, root, case):
+        return self._open_history(root, case['case_id'])
+
+    def _open_history(self, root, case_id=None):
+        if self._closing:
+            return None
         if self.history_dialog is None:
-            self.history_dialog=HistoryWindow(self.library_root,self)
+            self.history_dialog = HistoryWindow(parent=self)
             self.history_dialog.worker.finished.connect(self._records_idle)
             self.history_dialog.worker.changed.connect(self._update_analysis)
-        self.history_dialog._closing=False
-        if not self.history_dialog.worker.busy:self.history_dialog.refresh()
+        history = self.history_dialog
+        history._closing = False
+        if case_id or history.case_id or root and str(root) != history.root:
+            history.use_library(root, case_id)
+        if not history.worker.busy:
+            history.refresh()
         self._update_analysis()
-        self.history_dialog.show();self.history_dialog.raise_()
-        return self.history_dialog
+        history.show()
+        history.raise_()
+        return history
 
-    def choose_case(self):
-        if self.analysis.busy or self._records_busy() or self._closing:return None
-        if self.case_dialog is not None:self.case_dialog.close()
-        self.case_dialog=CaseSelector(self.library_root,self.current_case,self)
-        self.case_dialog.selected.connect(self.apply_case)
+    def _case_selector(self):
+        if self.case_dialog is not None:
+            self.case_dialog.close()
+            self.case_dialog.deleteLater()
+        self.case_dialog = CaseSelector(self.library_root, self.current_case, self)
         self.case_dialog.worker.changed.connect(self._update_analysis)
         self.case_dialog.worker.finished.connect(self._records_idle)
-        self.case_dialog.show()
         return self.case_dialog
+
+    def choose_case(self):
+        if self.analysis.busy or self._records_busy() or self._closing:
+            return None
+        selector = self._case_selector()
+        selector.selected.connect(self.apply_case)
+        selector.archive_requested.connect(self.open_case_archive)
+        selector.show()
+        return selector
 
     def apply_case(self,root,case):
         if self.analysis.busy or self.records_worker.busy or self._closing:return False
-        self.library_root=str(root) if root else None;self.current_case=deepcopy(case)
+        new_root = str(root) if root else None
+        history = self.history_dialog
+        if new_root and new_root != self.library_root and history is not None and history.case_id is None:
+            history.use_library(new_root)
+        self.library_root = new_root
+        self.current_case = deepcopy(case)
         self._update_analysis()
         return True
 
-    def _record_saved(self,result,error):
+    def _record_saved(self, result, error):
         if error or not result['ok']:
-            self.error_label.setText('保存记录失败：'+(error or result['message']));self.error_label.show()
+            message = error or result['message']
+            self.error_label.setText('保存记录失败：' + message)
+            self.error_label.show()
+            if self.report_dialog is not None:
+                self.report_dialog.archive_status.setText('保存失败：' + message)
         else:
-            report='含报告' if result['record']['report_path'] else '报告未生成，可预览后再次保存补充'
+            row = result['record']
+            if result['report_id']:
+                self.archived_report = (row['record_id'], result['report_id'])
+            self._update_report_archive()
             self.error_label.hide()
-            self.statusBar().showMessage('分析记录已保存（'+report+'） · '+result['root'])
+            message = '分析记录已保存（含报告）' if row['report_path'] else '分析记录已保存（未归档报告）'
+            self.statusBar().showMessage(message + ' · ' + result['root'])
+            if self.history_dialog is not None:
+                self.history_dialog.refresh_saved_case(result['root'], row['case_id'])
         self._analysis_idle()
 
     def save_record(self):
-        run=self.analysis.current_run
-        if self._closing or self.analysis.busy or self.report_exporter.busy or self._records_busy() or run is None:return False
-        binding=self.run_cases.get(run.run_id)
-        if not binding or binding!=(self.library_root,self.current_case) or self.current_case is None:
-            self.error_label.setText('请先选择病例并重新开始分析；已有结果不能改挂到其他病例。');self.error_label.show();return False
-        try:snapshot=ExportSnapshot.capture(self.analysis.context,run)
-        except ValueError as error:self.error_label.setText(str(error));self.error_label.show();return False
-        report=None
-        if self.report_dialog is not None:
-            candidate=self.report_dialog.report
-            source=candidate.data['source']
-            if source['run']['run_id']==run.run_id and source['image']['image_id']==snapshot.context.image_id:report=candidate
-        job=dict(kind='save',root=self.library_root,case=deepcopy(self.current_case),snapshot=snapshot,report=report)
+        run = self.analysis.current_run
+        if self._closing or self.analysis.busy or self.report_exporter.busy or self._records_busy() or run is None:
+            return False
+        binding = self.run_cases.get(run.run_id)
+        if not binding or binding != (self.library_root, self.current_case) or self.current_case is None:
+            self.error_label.setText('本次分析没有匹配的病例。临时分析可从报告预览关联病例。')
+            self.error_label.show()
+            return False
+        try:
+            snapshot = ExportSnapshot.capture(self.analysis.context, run)
+        except ValueError as error:
+            self.error_label.setText(str(error))
+            self.error_label.show()
+            return False
+        report = self._preview_for(run)
+        job = dict(kind='save', root=self.library_root, case=deepcopy(self.current_case),
+                   snapshot=snapshot, report=report)
         self.statusBar().showMessage('正在后台保存原图、分析结果及已有报告…')
-        return self.records_worker.start(job,None)
+        started = self.records_worker.start(job, None)
+        if started and report is not None:
+            self.report_dialog.archive_status.setText('正在保存到病例档案…')
+        return started
 
     def _update_analysis(self):
         run = self.analysis.current_run
         busy=self._records_busy()
+        self._update_report_archive()
         self.history_button.setEnabled(not self._closing)
         self.case_button.setEnabled(not self.analysis.busy and not busy and not self._closing)
         self.case_label.setText(f"当前病例：{self.current_case['case_code']} · "+{'left':'左眼','right':'右眼','unspecified':'未指定'}[self.current_case['eye']] if self.current_case else "临时分析 · 未选择病例")
@@ -440,6 +594,13 @@ class MainWindow(QMainWindow):
         self.analyze_button.setEnabled(
             self.analysis.context is not None and self.analysis.available
             and not self.analysis.busy and not self._records_busy() and not self._closing)
+        for button, primary in ((self.import_button, self.document is None),
+                                (self.analyze_button, self.analyze_button.isEnabled())):
+            name = "primary" if primary else ""
+            if button.objectName() != name:
+                button.setObjectName(name)
+                button.style().unpolish(button)
+                button.style().polish(button)
         self.cancel_analysis_button.setEnabled(self.analysis.busy and not self.analysis.cancelling)
         if self._closing:
             text = "正在等待分析任务安全退出…"
@@ -451,11 +612,9 @@ class MainWindow(QMainWindow):
             text = {"success": "分析完成", "partial_success": "分析部分完成",
                     "failed": "分析失败", "cancelled": "分析已取消"}.get(
                         self.analysis.current_run.status, "分析中…")
-            failures = [f"{result.module_id}：{result.error.message}"
-                        for result in self.analysis.current_run.modules.values()
-                        if result.error and result.state == "failed"]
-            if failures:
-                text += "\n" + "\n".join(failures)
+            if any(result.error and result.state == "failed"
+                   for result in run.modules.values()):
+                text += " · 失败原因见分析结果"
         elif not self.analysis.available:
             needs_input = any(m.enabled and getattr(self.analysis.registry.get(m.adapter_id), "requires_input", False)
                               and m.module_id not in self.analysis.input_outputs for m in self.analysis.config.modules)

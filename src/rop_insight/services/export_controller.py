@@ -19,7 +19,7 @@ class ExportWorker(QObject):
             self.done.emit(result,'')
         except Exception:
             logging.getLogger('rop_insight.analysis').exception('Result export failed')
-            self.done.emit(None,'导出失败，请检查目录权限、磁盘空间及本地日志；本次未发布结果目录。')
+            self.done.emit(None,'导出失败，请检查同名文件、保存位置、磁盘空间及本地日志。')
 
 
 class ExportController(QObject):

@@ -11,7 +11,12 @@ class SavedReportWindow(QDialog):
         self.setWindowTitle('已有报告 · '+saved['report_id']);self.resize(900,820)
         self._released=False
         layout=QVBoxLayout(self);tabs=QTabWidget();layout.addWidget(tabs)
-        text=QPlainTextEdit();text.setReadOnly(True);text.setPlainText(saved['text']);tabs.addTab(text,'原报告正文')
+        text=QPlainTextEdit();text.setReadOnly(True);text.setPlainText(saved['text']);tabs.addTab(text,'原详细报告')
+        if saved.get('summary') is not None:
+            summary = QPlainTextEdit()
+            summary.setReadOnly(True)
+            summary.setPlainText(saved['summary'])
+            tabs.addTab(summary, '原简要报告')
         self.view=QPdfView(self);self.pdf=QPdfDocument(self)
         self.buffer=QBuffer(self);self.buffer.setData(QByteArray(saved['pdf']));self.buffer.open(QIODevice.OpenModeFlag.ReadOnly)
         self.pdf.load(self.buffer)

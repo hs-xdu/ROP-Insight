@@ -14,7 +14,7 @@ from rop_insight.models.analysis_result import timestamp
 from rop_insight.services.result_exporter import ExportSnapshot,export_bundle,pixel_hash
 from rop_insight.services.report_builder import snapshot_result
 from rop_insight.services.report_exporter import export_report_bundle
-from rop_insight.services.image_loader import ImageLoader
+from rop_insight.services.image_loader import ImageLoader, ORIGINAL_EXTENSIONS
 
 _SAVE_LOCK=Lock()
 
@@ -149,7 +149,12 @@ class LocalRecords:
         record_id=snapshot.run.run_id
         if str(UUID(record_id))!=record_id:raise ValueError('分析记录ID无效')
         identity=dict(case=dict(case),run_id=record_id,image_id=snapshot.context.image_id,source=snapshot_result(snapshot))
-        if report is not None and report.data['source']!=identity['source']:raise ValueError('报告与当前分析快照不一致')
+        if report is not None:
+            data = report.data
+            if data['source'] != identity['source']:
+                raise ValueError('报告与当前分析快照不一致')
+            if 'case' in data and data['case'] != {key: case[key] for key in ('case_id', 'case_code', 'eye', 'exam_date')}:
+                raise ValueError('报告病例与当前分析记录不一致')
         with _SAVE_LOCK:
             with self._db() as db:
                 stored=db.execute('SELECT * FROM cases WHERE case_id=?',(case['case_id'],)).fetchone()
@@ -167,7 +172,7 @@ class LocalRecords:
                 staging=Path(tempfile.mkdtemp(prefix='.save-',dir=_safe(self.root,'records')))
                 try:
                     bundle=export_bundle(snapshot,staging)
-                    original='original.png' if snapshot.context.format=='PNG' else 'original.jpg'
+                    original = 'original' + ORIGINAL_EXTENSIONS[snapshot.context.format]
                     source=Path(snapshot.context.source)
                     destination=bundle/original
                     with source.open('rb') as src,destination.open('xb') as dst:
@@ -196,12 +201,19 @@ class LocalRecords:
                 folder=export_report_bundle(report,parent)
                 sha=_hash(folder/'report_manifest.json');self._verify_report(folder,sha,identity)
                 relative=(folder/'report.pdf').relative_to(self.root).as_posix()
-                with self._db(True) as db:db.execute('UPDATE analysis_records SET report_path=?,report_sha256=? WHERE record_id=? AND report_path IS NULL',(relative,sha,record_id))
+                with self._db(True) as db:
+                    attached = db.execute('''UPDATE analysis_records SET report_path=?,report_sha256=?
+                        WHERE record_id=? AND case_id=? AND report_path IS NULL''',
+                        (relative,sha,record_id,case['case_id'])).rowcount
+                if not attached:
+                    # Another process already selected a report; this candidate belongs to this call.
+                    shutil.rmtree(folder)
             return self.verify_record(record_id)
 
 
 def record_job(job,unused=None):
     """One background entry point; return expected errors as user-readable status."""
+    store = None
     try:
         store=LocalRecords(job['root'])
         if job['kind']=='cases':return dict(ok=True,kind='cases',root=str(store.root),cases=store.cases())
@@ -209,7 +221,17 @@ def record_job(job,unused=None):
             case=store.create_case(job['code'],job['eye'],job['date'])
             return dict(ok=True,kind='create',root=str(store.root),case=case,cases=store.cases())
         row=store.save_record(job['case'],job['snapshot'],job.get('report'))
-        return dict(ok=True,kind='save',record=row,root=str(store.root))
+        report_id = None
+        if row['report_path']:
+            report_id = _json(_safe(store.root, row['report_path']).parent / 'report_manifest.json')['report_id']
+        return dict(ok=True,kind='save',record=row,root=str(store.root),report_id=report_id)
     except (OSError,sqlite3.Error,ValueError,KeyError) as error:
         message=str(error) if isinstance(error,ValueError) else '文件或数据库读写失败，请检查权限、磁盘及源文件'
+        if store is not None and job['kind'] == 'save' and job.get('report') is not None:
+            try:
+                row = store.verify_record(job['snapshot'].run.run_id, include_report=False)
+                if row['case_id'] == job['case']['case_id'] and not row['report_path']:
+                    message = '分析已保存，报告未保存。' + message
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                pass
         return dict(ok=False,kind=job['kind'],message=message)

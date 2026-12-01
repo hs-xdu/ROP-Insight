@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "rule_version": "P5-R2-text-policy-v4",
+  "signoff_id": "P5-R2-signoff-20261130",
+  "status": "rules_frozen_p5_r3_not_authorized",
+  "p5_r3_authorized": false,
+  "reference": {
+    "id": "SZ727-XJ404-eye-equal-v1",
+    "label": "深圳—西京研究参考样本分布",
+    "method": "weighted_inverse_ecdf",
+    "interpolation": false,
+    "centers": [
+      {
+        "name": "深圳",
+        "total": 727,
+        "unit": "image",
+        "weight": "1/2"
+      },
+      {
+        "name": "西京",
+        "total": 404,
+        "unit": "frozen_one_image_per_eye",
+        "weight": "1/2"
+      }
+    ],
+    "normalize_over": "valid_values_per_metric_within_each_center"
+  },
+  "source_policy": "P5_R2_TEXT_POLICY.md",
+  "signoff": "P5_R2_SIGNOFF.md",
+  "threshold_encoding": "exact_decimal_string",
+  "display": ".12g",
+  "banding": {
+    "low": "x < p25",
+    "middle": "p25 <= x <= p75",
+    "high": "x > p75",
+    "precision": "unrounded"
+  },
+  "state_precedence": [
+    "known_failure",
+    "unavailable",
+    "valid_special_zero",
+    "approved_and_computation_matches",
+    "value_only"
+  ],
+  "require_cohort_membership": false,
+  "require_per_image_manual_review": false,
+  "no_reason_text": "原因未记录",
+  "unknown_or_mismatched_computation": "value_only",
+  "metrics": [
+    {
+      "metric": "T1",
+      "name": "血管迂曲指数 T1",
+      "unit": "无量纲",
+      "grid": 1024,
+      "definition": "按血管段长度加权汇总其路径长度与端点弦长之比，用于描述血管路径的弯曲绕行特征。",
+      "mode": "banded",
+      "approval": "approved_statistical_rule",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": "SZ727-XJ404-eye-equal-v1",
+      "thresholds": {
+        "p25": "1.0300192884287542",
+        "p75": "1.051244720797548"
+      },
+      "applicability": [
+        "原生 1024 网格",
+        "冻结的 Vessel、原生预处理和血管段计算口径匹配"
+      ],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "banded": "本次分析的血管迂曲指数 T1 为 {value}，处于深圳—西京研究参考样本的{level}统计区间。该指标反映纳入血管段的路径长度与弦长之比按长度加权后的结果，可用于描述血管路径的弯曲绕行特征。",
+        "value_only": "血管迂曲指标 T1 为 {value}（无量纲），用于描述血管路径相对于端点直线距离的弯曲绕行特征。"
+      }
+    },
+    {
+      "metric": "sliding_window_max_density_gradient",
+      "name": "最大局部密度变化",
+      "unit": "无量纲比例",
+      "grid": 512,
+      "definition": "在有效 FOV 内，使用 32×32 窗口、步长 16 的固定先行后列扫描序列，取相邻有效窗口密度差绝对值的最大值，包含换行衔接处的比较，不是一般二维空间梯度。",
+      "mode": "banded",
+      "approval": "approved_statistical_rule",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": "SZ727-XJ404-eye-equal-v1",
+      "thresholds": {
+        "p25": "0.13725490196078433",
+        "p75": "0.2474747474747475"
+      },
+      "applicability": [
+        "冻结 512 几何及 FOV 匹配",
+        "32×32 窗、步长 16 和固定先行后列扫描规则匹配"
+      ],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "banded": "本次分析的最大局部密度变化为 {value}，处于深圳—西京研究参考样本的{level}统计区间。该指标反映固定滑动窗口扫描序列中相邻有效窗口血管密度差绝对值的最大值。",
+        "value_only": "最大局部密度变化为 {value}（无量纲比例），表示按固定窗口扫描规则得到的相邻有效窗口血管密度差的最大绝对值。"
+      }
+    },
+    {
+      "metric": "fractal_dimension",
+      "name": "血管分形维数 FD",
+      "unit": "无量纲",
+      "grid": 512,
+      "definition": "对有效视野内的二值血管图案进行固定盒尺度计数拟合，估计血管图案的分形维数，不能直接等同于临床病变复杂程度。",
+      "mode": "banded",
+      "approval": "approved_statistical_rule",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": "SZ727-XJ404-eye-equal-v1",
+      "thresholds": {
+        "p25": "1.3003596553880044",
+        "p75": "1.4217871973438125"
+      },
+      "applicability": [
+        "有效血管掩膜及 FOV",
+        "冻结 512 网格及固定盒计数尺度规则匹配"
+      ],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "banded": "血管分形维数 FD 为 {value}（无量纲），处于{reference}的{level}区间，反映既定盒计数尺度下血管图案的分形特征。",
+        "value_only": "血管分形维数 FD 为 {value}（无量纲），用于描述有效视野内血管图案在既定尺度下的分形特征。"
+      }
+    },
+    {
+      "metric": "ridge_solidity",
+      "name": "Ridge 实心度",
+      "unit": "无量纲",
+      "grid": 512,
+      "definition": "取平滑后的最大 Ridge 八连通分量，以外轮廓面积除以凸包面积加稳定项，描述轮廓区域对凸包的相对填充程度，并非面积—周长紧凑度。",
+      "mode": "banded",
+      "approval": "approved_statistical_rule",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": "SZ727-XJ404-eye-equal-v1",
+      "thresholds": {
+        "p25": "0.3534580081133404",
+        "p75": "0.541630575948286"
+      },
+      "applicability": [
+        "有效且对齐的 Ridge Mask",
+        "最大连通分量轮廓有效",
+        "冻结 512 处理口径匹配"
+      ],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "banded": "Ridge 实心度为 {value}（无量纲），处于{reference}的{level}区间，反映最大 Ridge 连通区域相对于其凸包的填充程度。",
+        "value_only": "Ridge 实心度为 {value}（无量纲），用于描述最大 Ridge 连通区域相对于其凸包的填充程度。"
+      }
+    },
+    {
+      "metric": "S_median",
+      "name": "连续严重程度评分",
+      "unit": "冻结后验相对尺度",
+      "grid": 1024,
+      "definition": "采用冻结 full26 贝叶斯模型，根据规定血管形态特征计算后验评分，以后验中位数作为评分；95% 后验区间反映该模型下的不确定性，不是临床分期区间。",
+      "mode": "score_banded",
+      "approval": "approved_statistical_rule",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": "SZ727-XJ404-eye-equal-v1",
+      "thresholds": {
+        "p25": "3.0714403397181567",
+        "p75": "4.18056878414292"
+      },
+      "applicability": [
+        "冻结 full26 模型及后验参数匹配",
+        "至少五条有效血管段且通过原评分质控",
+        "原评分本身有效"
+      ],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "banded": "评分中位数处于{reference}的{level}区间，表示在冻结模型相对评分尺度上的统计位置。与下列相应的评分正文并列，是否附加不依赖区间状态。",
+        "score_and_interval_valid": "连续严重程度评分为 {value}，95% 后验区间为 [{lower}, {upper}]；该评分为冻结模型计算的后验中位数。",
+        "score_valid_interval_unavailable": "连续严重程度评分为 {value}（冻结后验相对尺度）。95% 后验区间不可用：{reason}。"
+      },
+      "interval_independent": true,
+      "interval_missing_blocks_banding": false,
+      "invalid_score_blocks_banding": true,
+      "preserve_original_interval": true
+    },
+    {
+      "metric": "T3",
+      "name": "血管曲率相关迂曲指标 T3",
+      "unit": "模型像素⁻¹",
+      "grid": 1024,
+      "definition": "对符合条件的血管段计算样条平均绝对曲率，并按段长加权；值依赖原生网格尺度。",
+      "mode": "value_only",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "value_only": "血管曲率相关迂曲指标 T3 为 {value}（模型像素⁻¹），用于描述符合计算条件的血管段曲率特征。"
+      }
+    },
+    {
+      "metric": "vessel_area_density_fov",
+      "name": "血管面积密度 VD",
+      "unit": "无量纲比例",
+      "grid": 512,
+      "definition": "有效视野内血管分割前景面积占比，不直接表示血流量、血管条数或血管扩张程度。",
+      "mode": "value_only",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "value_only": "血管面积密度 VD 为 {value}（无量纲比例），表示有效视野内血管分割前景的面积占比。"
+      }
+    },
+    {
+      "metric": "B3",
+      "name": "血管骨架三度节点密度 B3",
+      "unit": "节点数／模型像素²",
+      "grid": 1024,
+      "definition": "指原生骨架图中符合排除规则、度恰为 3 的节点数与有效视网膜像素面积之比，不能当作全部分叉点数量。",
+      "mode": "zero_or_value",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "value_only": "血管骨架三度节点密度 B3 为 {value}（节点数／模型像素²），表示符合规则的三度骨架节点在有效区域内的数量密度。",
+        "valid_zero": "血管骨架三度节点密度 B3 为 0（节点数／模型像素²）；按既定规则，在有效区域内未统计到符合条件的三度骨架节点。"
+      }
+    },
+    {
+      "metric": "ridge_area_ratio_fov",
+      "name": "Ridge 面积比例",
+      "unit": "无量纲比例",
+      "grid": 512,
+      "definition": "将与有效视野相交的 Ridge 掩膜按既定 5×5 椭圆闭运算处理，再计算前景像素数与 FOV 面积之比。闭运算后未再次裁 FOV，不能人为截断大于 1 的结果。",
+      "mode": "value_only",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "value_only": "Ridge 面积比例为 {value}（无量纲比例），表示既定处理规则下 Ridge 前景面积相对于有效视野面积的比例。"
+      }
+    },
+    {
+      "metric": "ridge_outer_vessel_density",
+      "name": "Ridge 外环血管密度",
+      "unit": "无量纲比例",
+      "grid": 512,
+      "definition": "对最大 Ridge 连通分量进行 11×11 椭圆膨胀、去除原区域并裁入 FOV，计算所得外环内血管分割前景面积占比。",
+      "mode": "outer_ring_states",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "Ridge 外环血管密度不可用：{reason}。保留已记录的空 Ridge、外环无效或其他原因，不推断。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "valid_zero": "Ridge 外环血管密度为 0（无量纲比例）；在所定义的有效 Ridge 外环内未统计到血管分割前景像素。",
+        "value_only": "Ridge 外环血管密度为 {value}（无量纲比例），表示有效 Ridge 外环内血管分割前景的面积占比。"
+      }
+    },
+    {
+      "metric": "ridge_max_radius_ratio",
+      "name": "Ridge 最大径向位置",
+      "unit": "FOV 等效半径比",
+      "grid": 512,
+      "definition": "最大 Ridge 连通分量中最远像素到 FOV 中心的距离，与 FOV 等效圆半径之比；可能大于 1，不对应 ICROP3 Zone。",
+      "mode": "value_only",
+      "approval": "approved_without_statistical_bands",
+      "signoff_id": "P5-R2-signoff-20261130",
+      "reference_id": null,
+      "thresholds": null,
+      "applicability": [],
+      "templates": {
+        "unavailable": "{metric} 暂不可用：{reason}。",
+        "failed": "{metric} 计算失败：{reason}。",
+        "value_only": "Ridge 最大径向位置为 {value}（FOV 等效半径比），表示最大 Ridge 连通区域最远点相对于视野等效半径的径向距离。"
+      }
+    }
+  ]
+}

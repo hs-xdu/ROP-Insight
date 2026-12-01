@@ -7,7 +7,9 @@ from rop_insight.services.image_loader import ImageLoader, ImageLoadError
 
 @pytest.mark.parametrize("name,fmt,expected", [
     ("眼底.png", "PNG", "PNG"), ("eye.JPG", "JPEG", "JPEG"),
-    ("eye.JpEg", "JPEG", "JPEG"),
+    ("eye.JpEg", "JPEG", "JPEG"), ("eye.JFIF", "JPEG", "JPEG"),
+    ("eye.BMP", "BMP", "BMP"), ("eye.TiF", "TIFF", "TIFF"),
+    ("eye.tiff", "TIFF", "TIFF"), ("eye.webp", "WEBP", "WEBP"),
 ])
 def test_supported_images_and_metadata(image_file, name, fmt, expected):
     path = image_file(name, 123, 87, fmt)

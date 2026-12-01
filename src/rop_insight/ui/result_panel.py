@@ -1,8 +1,10 @@
 """Compact layer controls and source-backed results; no synthetic defaults."""
 
+from math import isfinite
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QComboBox, QLabel, QSlider,
-                            QCheckBox, QProgressBar, QSizePolicy)
+                            QCheckBox, QProgressBar, QSizePolicy, QHBoxLayout, QPushButton)
 
 CLASSES = ("Normal", "Stage 1", "Stage 2", "Stage 3")
 STATE_NAMES = {"pending": "等待", "running": "运行中", "success": "成功", "failed": "失败",
@@ -17,51 +19,56 @@ METRIC_NAMES = {"ridge_area_ratio_fov": "Ridge 面积比例", "ridge_solidity": 
 class ResultPanel(QWidget):
     layers_changed = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, viewer_column=None):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel("结果与图层"))
+        layers = QHBoxLayout()
+        opacity_row = QHBoxLayout()
+        host = layout if viewer_column is None else viewer_column
+        host.addLayout(layers)
+        host.addLayout(opacity_row)
         self.mode = QComboBox()
         for title, value in (("原始图像", "original"), ("Ridge Mask", "ridge"),
                              ("Vessel Mask", "vessel"), ("叠加显示", "overlay")):
             self.mode.addItem(title, value)
         self.mode.setMinimumWidth(0)
         self.mode.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        layout.addWidget(self.mode)
+        layers.addWidget(self.mode, 1)
         self.checks = {}
         for name in ("ridge", "vessel"):
             check = QCheckBox(name.capitalize() + " 叠加")
             check.setChecked(True)
             check.toggled.connect(self.layers_changed)
-            layout.addWidget(check)
+            layers.addWidget(check)
             self.checks[name] = check
         self.opacity = QSlider(Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.setValue(50)
         self.opacity_label = QLabel("叠加透明度：50%")
-        layout.addWidget(self.opacity_label)
-        layout.addWidget(self.opacity)
+        opacity_row.addWidget(self.opacity_label)
+        opacity_row.addWidget(self.opacity)
         self.opacity.valueChanged.connect(self._opacity_changed)
         self.mode.currentIndexChanged.connect(self.layers_changed)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.status)
+
         self.metrics_label = QLabel("量化指标：未提供")
         self.metrics_label.setTextFormat(Qt.TextFormat.PlainText)
         self.metrics_label.setWordWrap(True)
         self.metrics_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.metrics_label)
+
         self.score_label = QLabel()
         self.auxiliary_label = QLabel()
         for label in (self.score_label, self.auxiliary_label):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            layout.addWidget(label)
+
         self.prediction = QLabel()
+        self.prediction.setObjectName("prediction")
         layout.addWidget(self.prediction)
         self.bars = []
         for name in CLASSES:
@@ -70,6 +77,15 @@ class ResultPanel(QWidget):
             bar.setRange(0, 1000)
             layout.addWidget(bar)
             self.bars.append(bar)
+        layout.addWidget(self.score_label)
+        layout.addWidget(self.auxiliary_label)
+        self.metrics_toggle = QPushButton("查看量化指标")
+        self.metrics_toggle.setCheckable(True)
+        self.metrics_toggle.toggled.connect(self.metrics_label.setVisible)
+        layout.addWidget(self.metrics_toggle)
+        self.metrics_label.hide()
+        layout.addWidget(self.metrics_label)
+        layout.addWidget(self.status)
         self.reset()
 
     def _opacity_changed(self, value):
@@ -115,10 +131,14 @@ class ResultPanel(QWidget):
                         f"RBF-SVM 辅助分类：{auxiliary['prediction']}\n未校准概率；与 A6 独立展示"
                         if auxiliary['status'] == 'available' else f"RBF-SVM 辅助分类：不可用 · {auxiliary['reason']}")
             if result.state == "success" and result.output and "metrics" in result.output.values:
+                t1 = result.output.values.get("feature_values", {}).get("T1")
+                t1_text = (f"{t1:.12g} 无量纲" if type(t1) in (int, float) and isfinite(t1)
+                           else "不可用 · 缺少有效原始指标")
                 self.metrics_label.setText("结构量化\n" + "\n".join(
                     f"{METRIC_NAMES.get(name,name)}：{metric['value']:.6g} {metric['unit']}（{metric['grid']}网格）" if metric['value'] is not None
                     else f"{METRIC_NAMES.get(name,name)}：不可用 · {metric['reason']}"
-                    for name, metric in result.output.values['metrics'].items()))
+                    for name, metric in result.output.values['metrics'].items())
+                    + '\n血管迂曲指数 T1：' + t1_text)
         self.status.setText("\n".join(
             f"{name}：{STATE_NAMES[result.state]}"
             + ("（用户导入）" if result.output and result.output.values.get("source") == "user_imported_ridge" else "")

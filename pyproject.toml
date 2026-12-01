@@ -15,6 +15,9 @@ rop-insight = "rop_insight.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"rop_insight.services" = ["p5_r2_rules.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

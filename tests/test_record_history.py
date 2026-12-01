@@ -47,3 +47,29 @@ def test_history_window_search_and_current_analysis_preserved(qtbot,saved_input)
     window.close()
     assert main.analysis.context is snapshot.context and main.analysis.current_run is snapshot.run
     main.close()
+
+
+def test_history_follows_active_library_and_drops_old_selection(qtbot, saved_input, tmp_path):
+    from rop_insight.services.local_records import LocalRecords
+    from rop_insight.ui.main_window import MainWindow
+    store, case, snapshot = saved_input
+    store.save_record(case, snapshot)
+    main = MainWindow()
+    qtbot.addWidget(main)
+    history = main.open_history()
+    history.close()
+    assert main.apply_case(store.root, case)
+    history = main.open_history()
+    assert history.root == str(store.root)
+    qtbot.waitUntil(lambda: history.table.rowCount() == 1)
+    assert history.table.item(0, 0).text() == case['case_code']
+    history.table.selectRow(0)
+    assert history.open_button.isEnabled()
+    other = LocalRecords(tmp_path / 'second-library')
+    other_case = other.create_case('TEST-002')
+    assert main.apply_case(other.root, other_case)
+    qtbot.waitUntil(lambda: not history.worker.busy)
+    assert history.table.rowCount() == 0
+    assert not history.open_button.isEnabled()
+    assert history.details.toPlainText() == ''
+    main.close()

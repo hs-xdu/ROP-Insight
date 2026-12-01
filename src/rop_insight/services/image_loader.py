@@ -9,6 +9,17 @@ from PyQt6.QtGui import QImageReader
 from rop_insight.models.image_document import ImageDocument
 
 
+IMAGE_FORMATS = {
+    '.jpg': 'jpeg', '.jpeg': 'jpeg', '.jfif': 'jpeg', '.png': 'png',
+    '.bmp': 'bmp', '.tif': 'tiff', '.tiff': 'tiff', '.webp': 'webp',
+}
+ORIGINAL_EXTENSIONS = {'JPEG': '.jpg', 'PNG': '.png', 'BMP': '.bmp',
+                       'TIFF': '.tiff', 'WEBP': '.webp'}
+FORMAT_NAMES = 'JPG、JPEG、JFIF、PNG、BMP、TIFF、WebP'
+_IMAGE_PATTERNS = [case for suffix in IMAGE_FORMATS for case in ('*'+suffix, '*'+suffix.upper())]
+FUNDUS_IMAGE_FILTER = f"眼底图像 ({' '.join(_IMAGE_PATTERNS)});;所有文件 (*)"
+
+
 class ImageLoadError(ValueError):
     """A user-facing failure to load a supported image."""
 
@@ -22,8 +33,9 @@ class ImageLoader:
     def load(self, path: str | Path) -> ImageDocument:
         path = Path(path)
         suffix = path.suffix.lower()
-        if suffix not in {".jpg", ".jpeg", ".png"}:
-            raise ImageLoadError("仅支持 JPG、JPEG 和 PNG 图像。")
+        expected = IMAGE_FORMATS.get(suffix)
+        if expected is None:
+            raise ImageLoadError(f"支持的眼底图像格式：{FORMAT_NAMES}。")
         if not path.is_file():
             raise ImageLoadError("文件不存在或不是普通文件，请重新选择。")
         file = QFile(str(path))
@@ -33,16 +45,18 @@ class ImageLoader:
             reader = QImageReader(file)
             reader.setDecideFormatFromContent(True)
             actual = bytes(reader.format()).decode("ascii", errors="replace").lower()
-            expected = "png" if suffix == ".png" else "jpeg"
-            if actual not in {"png", "jpeg", "jpg"}:
-                raise ImageLoadError("文件不是有效的 JPEG 或 PNG 图像，或文件已损坏。")
-            if ("jpeg" if actual == "jpg" else actual) != expected:
+            actual = { 'jpg': 'jpeg', 'jfif': 'jpeg', 'tif': 'tiff' }.get(actual, actual)
+            if actual not in IMAGE_FORMATS.values():
+                raise ImageLoadError("无法识别受支持的图像格式，文件可能损坏。")
+            if actual != expected:
                 raise ImageLoadError("文件扩展名与实际图像格式不一致。")
             size = reader.size()
             if not size.isValid():
                 raise ImageLoadError("无法读取图像尺寸，文件可能已损坏。")
             if size.width() * size.height() > self.max_pixels:
                 raise ImageLoadError(f"图像超过 {self.max_pixels:,} 像素的加载上限。")
+            if reader.imageCount() > 1:
+                raise ImageLoadError("单次分析需要一张静态图像，请先将多页或动画文件另存为单张图像。")
             image = reader.read()
             if image.isNull():
                 raise ImageLoadError("图像解码失败，文件可能损坏或超出内存限制。")

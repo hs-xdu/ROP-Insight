@@ -1,6 +1,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from threading import Event
@@ -12,6 +13,8 @@ from rop_insight.models.analysis_result import (AnalysisOutput,ClassificationDat
     ImageContext,AnalysisRun,ModuleResult,MaskData)
 from rop_insight.services.analysis_config import AnalysisConfig,ModuleConfig
 from rop_insight.services.image_loader import ImageLoader
+from rop_insight.models.report import ReportDocument
+from rop_insight.services import feature_descriptions as signed_rules, report_builder
 from rop_insight.services.report_builder import build_report,report_from_result,snapshot_result
 from rop_insight.services.report_template import render_html,render_text,number
 from rop_insight.services import report_exporter
@@ -65,7 +68,7 @@ def test_failed_module_never_publishes_stale_success(report_source,state):
     assert all(item['value'] is None for item in data['features'])
     assert data['score']['median'] is None and data['svm']['prediction'] is None
     text=render_text(report_from_result(report_source))
-    assert '报告包含未完成模块' in text and '常见范围' not in text
+    assert '部分成功' in text and '常见范围' not in text
 
 
 @pytest.mark.parametrize('value',[None,float('nan'),float('inf'),float('-inf'),True])
@@ -88,11 +91,11 @@ def test_html_escaping_paths_and_shared_preview_sections(report_source):
     report=report_from_result(report_source)
     html=render_html(report);text=render_text(report)
     assert '<script>' not in html and '<img src=' not in html
-    assert '&lt;script&gt;' in html and '&lt;b&gt;' in html
+    assert '&lt;script&gt;' in html and '&lt;b&gt;' not in html
     assert 'private' not in report.payload_json
-    for term in ('A6分期模型结果','连续评分与后验区间','SVM结构辅助分类','结果限制说明','版本与来源追溯'):
+    for term in ('ROP 智能分期','连续严重程度评分','SVM 辅助分类','结果说明','分析状态与来源'):
         assert term in html and term in text
-    assert '固定11项特征' in render_text(report,False)
+    assert '血管结构量化结果' in render_text(report,False)
 
 
 @pytest.mark.parametrize('change',[dict(schema_version=2),dict(run=dict(run_id='run',status='running',finished_at=None)),
@@ -115,7 +118,7 @@ def test_pdf_content_roundtrip_and_atomic_manifest(report_source,tmp_path,qtbot)
     pages,text=report_exporter.pdf_text(folder/'report.pdf')
     assert pages>=2
     normalized=''.join(text.split())
-    for term in ('血管迂曲指数T1','95%后验区间','SVM辅助类别：Stage2','不是临床诊断',number(report.data['score']['median'])):
+    for term in ('血管迂曲指标T1','95%后验区间','SVM辅助类别：Stage2','不作为临床分期或诊断依据',number(report.data['score']['median'])):
         assert ''.join(term.split()) in normalized
     assert (folder/'report_detail.txt').read_text(encoding='utf-8')==render_text(report)
     assert json.loads((folder/'report.json').read_text(encoding='utf-8'))==report.data
@@ -140,14 +143,14 @@ def test_long_chinese_unavailable_reasons_paginate_without_dropping_text(report_
     compact=''.join(text.split())
     assert pages>=3
     assert compact.count('长文本核对')==render_text(report).count('长文本核对')
-    assert 'SVM结果不可用' in compact and '版本与来源追溯' in compact
+    assert 'SVM结果不可用' in compact and '分析模块状态与来源' in compact
     from PyQt6.QtPdf import QPdfDocument
     pdf=QPdfDocument(None)
     try:
         pdf.load(str(folder/'report.pdf'))
         svm_pages=[''.join(pdf.getAllText(i).text().split()) for i in range(pdf.pageCount())
                    if 'SVM结构辅助分类' in ''.join(pdf.getAllText(i).text().split())]
-        assert len(svm_pages)==1 and '未经概率校准' in svm_pages[0]
+        assert len(svm_pages)==1 and 'SVM结果不可用' in svm_pages[0]
     finally:pdf.close()
 
 
@@ -196,7 +199,16 @@ def test_live_snapshot_matches_p4_json_and_survives_clear(report_source,image_fi
     assert window.report_button.isEnabled()
     dialog=window.preview_report()
     assert dialog is not None and dialog.isVisible()
-    assert '固定11项' in dialog.browsers[1].toPlainText()
+    assert 'Ridge 结构量化结果' in dialog.browsers[1].toPlainText()
+    assert set(dialog.images) == {'original', 'ridge', 'vessel', 'overlay'}
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtGui import QTextDocument
+    preview = dialog.images['original']
+    assert dialog.images['overlay'] != preview
+    for browser in dialog.browsers:
+        assert browser.document().resource(QTextDocument.ResourceType.ImageResource,
+                                           QUrl('rop-preview:/original')) == preview
+    assert 'rop-preview:/' not in dialog.report.payload_json
     assert not dialog.browsers[1].openExternalLinks()
     before=dialog.report.payload_json
     window.clear_image()
@@ -211,80 +223,224 @@ def test_report_export_thread_failure_retry_and_close(report_source,image_file,t
     dialog=window.preview_report()
     def fail(*args):raise OSError('failure')
     window.report_exporter.job=fail
-    with qtbot.waitSignal(window.report_exporter.finished):assert dialog.export_to(tmp_path)
+    with qtbot.waitSignal(window.report_exporter.finished):assert dialog.export_to(tmp_path/'report.pdf')
     assert '导出失败' in dialog.status.text() and dialog.export_button.isEnabled()
     entered,release=Event(),Event()
-    def slow(report,parent):
+    def slow(report,request):
         entered.set();release.wait(5)
-        return report_exporter.export_report_bundle(report,parent)
+        return report_exporter.export_report_file(report,request)
     window.report_exporter.job=slow
-    assert dialog.export_to(tmp_path)
+    assert dialog.export_to(tmp_path/'report.pdf')
     qtbot.waitUntil(entered.is_set)
     window.close();assert window.isVisible() and not window.report_button.isEnabled()
     release.set()
     qtbot.waitUntil(lambda:not window.report_exporter.busy and not window.isVisible(),timeout=10000)
-    assert len(list(tmp_path.glob('rop-report-*/report.pdf')))==1
+    assert (tmp_path/'report.pdf').is_file()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['report.pdf', 'synthetic_report.png']
 
 
-def test_shared_feature_descriptions_are_limited_to_three_and_do_not_grade(report_source):
-    before=deepcopy(report_source)
-    report=report_from_result(report_source)
-    description=report.data['feature_descriptions']
-    assert report.data['template_version']=='p5-factual-2'
-    assert [item['key'] for item in description['items']]==[
-        'vessel_area_density_fov','fractal_dimension','sliding_window_max_density_gradient']
-    assert description['grading_applied'] is False
-    assert all(item['grade'] is None and item['reference_interval'] is None for item in description['items'])
-    assert report_source==before
-    for item in description['items']:
-        assert item['value']==before['modules']['quantification']['values']['metrics'][item['key']]['value']
-        assert item['explanation'] and item['review_hint'] and item['grid']==512
-    for detailed in (True,False):
-        assert '血管量化文字摘要' in render_text(report,detailed)
-        assert '整体血管覆盖方面' in render_html(report,detailed)
-        assert '血管网络形态复杂程度方面' in render_text(report,detailed)
-    assert '重合指标分项说明' in render_text(report)
-    assert '重合指标分项说明' not in render_text(report,False)
+def descriptions(report):
+    return {item['key']: item for item in report.data['feature_descriptions']['items']}
+
+
+@pytest.fixture
+def signed_source(report_source):
+    """Synthetic portable snapshot with frozen provenance, not a real inference."""
+    data = report_source
+    image = data['image']
+    quant = data['modules']['quantification']
+    v = data['modules']['vessel']
+    r = data['modules']['ridge']
+    quant.update(model_version='chapter5_native_frozen', source_hashes=signed_rules.QUANT_HASHES.copy(),
+                 weights_sha256=signed_rules.SCORE_CONFIG)
+    quant['values'].update(source_hashes=signed_rules.QUANT_HASHES.copy(),
+        text_exclusion=signed_rules.NATIVE_EXCLUSION, posterior_config_sha256=signed_rules.SCORE_CONFIG,
+        geometry_512=dict(source_w=image['width'], source_h=image['height'], x1=0, x2=12,
+                          y1=0, y2=8, side=12, pad_x=0, pad_y=2, output_size=512))
+    v.update(model_version='vessels_july24_native_reference_refresh', weights_sha256=signed_rules.VESSEL_WEIGHT)
+    v['values'].update(weights_sha256=signed_rules.VESSEL_WEIGHT, backend_sha256=signed_rules.VESSEL_BACKEND,
+        protocol=signed_rules.NATIVE_PROTOCOL, rgb_pixels_sha256=image['rgb_pixel_sha256'], native_mask_sha256='f'*64)
+    r['values']['file_sha256']='e'*64
+    quant['values']['metrics']['S_median']['unit']='原后验相对评分'
+    quant['values']['score'].update(posterior_sha256=signed_rules.POSTERIOR, lower=2., upper=6., ci95_width=4.)
+    for key, val in {'T1':1.04, 'fractal_dimension':1.35, 'sliding_window_max_density_gradient':.18,
+                     'ridge_solidity':.45, 'S_median':4.}.items():
+        set_signed_value(data,key,val)
+    return data
+
+
+def set_signed_value(source, key, value):
+    q = source['modules']['quantification']['values']
+    q['feature_values'][key] = value
+    if key != 'T1':
+        q['metrics'][key]['value'] = value
+    if key == 'S_median':
+        q['score']['median'] = value
+
+
+def test_signed_descriptions_built_once_and_reused_in_previews(signed_source, monkeypatch, qtbot):
+    from rop_insight.services.export_controller import ExportController
+    from rop_insight.ui.report_dialog import ReportDialog
+    original = report_builder.describe_signed_features
+    calls = []
+    def counted(*a, **kw):
+        calls.append(1)
+        return original(*a, **kw)
+    monkeypatch.setattr(report_builder, 'describe_signed_features', counted)
+    before = deepcopy(signed_source)
+    report = report_from_result(signed_source)
+    data = report.data
+    items = descriptions(report)
+    assert data['template_version'] == 'p5-signed-3'
+    assert len(items) == 11 and sum(x['grade']=='中间' for x in items.values())==5
+    assert all(x['thresholds_used'] is None and not x['grade'] and x['definition']
+               for x in items.values() if x['key'] in set(FEATURES)-{
+                   'T1','fractal_dimension','sliding_window_max_density_gradient','ridge_solidity','S_median'})
+    assert signed_source == before
+    exporter = ExportController()
+    dialog = ReportDialog(report, exporter, lambda *_: False)
+    qtbot.addWidget(dialog)
+    for detailed, browser in zip((False, True),dialog.browsers):
+        plain = render_text(report, detailed)
+        assert plain.count(report_builder.CLINICAL_LIMITATION)==1
+        assert '| 血管迂曲指数 T1 | 1.0400 | 无量纲 | 中间 |' in plain
+        assert '研究参考统计位置：中间' in browser.toPlainText()
+        assert plain.count('95% 后验区间：') == 1
+        assert '下列相应' not in plain
+        group = plain.split('【血管与 Ridge 结构综合分析】')[1].split('【SVM 辅助分类】')[0]
+        assert report.data['morphology']['vessel'] in group
+        assert report.data['morphology']['ridge'] in group
+    short, full = (render_text(report, detailed) for detailed in (False, True))
+    assert 'Stage 3：40.00%' in full and '40.00%' not in short
+    assert '模型预测类别：Stage 3' in short
+    assert items['T1']['definition'] in full and items['T1']['definition'] not in short
+    assert set(calls)=={1} and len(calls)==1
+
+
+@pytest.mark.parametrize('key,edge',[
+    (k,edge) for k in ('T1','fractal_dimension','ridge_solidity',
+                        'sliding_window_max_density_gradient','S_median') for edge in ('p25','p75')])
+def test_signed_threshold_boundary_in_report(signed_source,key,edge):
+    rule = next(r for r in signed_rules._load_signed_rules()['metrics'] if r['metric']==key)
+    exact = float(rule['thresholds'][edge])
+    neighbor = math.nextafter(exact, -math.inf if edge=='p25' else math.inf)
+    assert number(neighbor)==number(exact)
+    for value, expected in ((exact,'中间'),(neighbor,'较低' if edge=='p25' else '较高')):
+        set_signed_value(signed_source,key,value)
+        item = descriptions(report_from_result(signed_source))[key]
+        assert item['grade']==expected and item['value']==value
+
+
+@pytest.mark.parametrize('score_valid,interval_valid',[(True,True),(True,False),(False,False),(False,True)])
+def test_report_score_and_interval_independent(signed_source,score_valid,interval_valid):
+    q = signed_source['modules']['quantification']['values']
+    q['score'].update(status='available' if score_valid else 'unavailable',
+                      reason=None if score_valid else '原评分不可用',
+                      interval_status='available' if interval_valid else 'unavailable',
+                      interval_reason=None if interval_valid else '原区间未保存')
+    if not interval_valid:
+        q['score'].update(lower=None,upper=None,ci95_width=None)
+    before = deepcopy(signed_source)
+    report = report_from_result(signed_source)
+    projection, item = report.data['score'], descriptions(report)['S_median']
+    assert projection['median']==(4. if score_valid else None)
+    assert item['grade']==('中间' if score_valid else None)
+    for detailed in (False,True):
+        text=render_text(report,detailed)
+        if score_valid and interval_valid:
+            assert '[2, 6]' in text
+        elif score_valid:
+            assert '原区间未保存' in text and '连续严重程度评分：4' in text
+        else:
+            assert '原评分不可用' in text
+        if not (score_valid and interval_valid):
+            assert '[2, 6]' not in text and projection['lower'] is None
+    assert signed_source==before
+
+
+def test_old_p4_missing_evidence_value_only_and_legacy_p5_renderable(report_source):
+    report = report_from_result(report_source)
+    items = descriptions(report)
+    assert len(items)==11 and not any(i['grade'] for i in items.values())
+    assert items['T1']['value']==1.2345678901234567
+    assert 'quantification_protocol_unverified' == items['T1']['fallback_reason']
+    legacy = report.data
+    legacy['template_version']='p5-factual-2'
+    legacy['feature_descriptions']=signed_rules.describe_features(legacy['features'])
+    for key in ('interval_status','interval_reason'):
+        legacy['score'].pop(key)
+    old_doc = ReportDocument(json.dumps(legacy))
+    assert '血管量化文字摘要' in render_text(old_doc,False)
+    assert '重合指标分项说明' in render_html(old_doc)
+    assert '95%后验区间：[1, 2]' in render_text(old_doc)
+
+
+def test_signed_projected_description_does_not_change_source_hash(signed_source,monkeypatch):
+    good = report_from_result(signed_source).data
+    expected=hashlib.sha256(json.dumps(good['source'],ensure_ascii=False,sort_keys=True,
+                                      separators=(',',':'),allow_nan=False).encode('utf-8')).hexdigest()
+    def missing():
+        raise FileNotFoundError('local resource')
+    monkeypatch.setattr(signed_rules,'_load_signed_rules',missing)
+    fallback=report_from_result(signed_source)
+    assert expected==good['source_snapshot_sha256']==fallback.data['source_snapshot_sha256']
+    assert fallback.data['source']==good['source']
+    assert not fallback.data['feature_descriptions']['grading_applied']
+    assert '[2, 6]' in render_text(fallback)
+    before=deepcopy(signed_source)
+    def bad(*a,**kw):
+        raise ValueError('构建失败')
+    monkeypatch.setattr(report_builder,'describe_signed_features',bad)
+    with pytest.raises(ValueError,match='构建失败'):
+        report_from_result(signed_source)
+    assert signed_source==before
+
+
+def test_conflicting_quantification_cannot_publish_descriptions(signed_source):
+    signed_source['modules']['duplicate']=deepcopy(signed_source['modules']['quantification'])
+    report=report_from_result(signed_source)
+    assert all(i['grade'] is None and i['value'] is None for i in descriptions(report).values())
+    assert 'A6 模型结果不可用' not in render_text(report)
+    assert 'source_conflict' in report.payload_json and 'source_conflict' not in render_text(report)
 
 
 @pytest.mark.parametrize('value',[None,float('nan'),float('inf'),float('-inf'),True])
-def test_shared_description_missing_values_do_not_produce_morphology(report_source,value):
-    metrics=report_source['modules']['quantification']['values']['metrics']
-    for key in ('vessel_area_density_fov','fractal_dimension','sliding_window_max_density_gradient'):
-        metrics[key]['value']=value
+def test_signed_description_does_not_describe_invalid_value(report_source,value):
+    report_source['modules']['quantification']['values']['metrics']['fractal_dimension']['value']=value
     report=report_from_result(report_source)
-    for item in report.data['feature_descriptions']['items']:
-        assert item['status']=='unavailable' and item['value'] is None
-    summary=render_text(report,False)
-    assert summary.count('本次不作对应形态描述')==3
-    assert '为0（' not in summary
+    item=descriptions(report)['fractal_dimension']
+    assert item['status']=='unavailable' and item['value'] is None and item['grade'] is None
+    assert '| 血管分形维数 FD | 不可用 |' in render_text(report,False)
 
 
-def test_shared_description_zero_is_valid_and_reasons_are_escaped(report_source):
-    metrics=report_source['modules']['quantification']['values']['metrics']
-    metrics['vessel_area_density_fov']['value']=0.
-    metrics['fractal_dimension'].update(value=None,status='unavailable',reason='<script>缺失原因</script>')
-    report=report_from_result(report_source)
-    assert report.data['feature_descriptions']['items'][0]['status']=='available'
-    assert '血管密度 VD为0（512网格）' in render_text(report,False)
-    for detailed in (True,False):
-        html=render_html(report,detailed)
-        assert '<script>' not in html
-        if detailed:assert '&lt;script&gt;缺失原因&lt;/script&gt;' in html
-        else:assert '具体不可用原因见详细报告' in html
+def test_signed_zero_empty_ridge_and_failure(report_source):
+    q=report_source['modules']['quantification']
+    metrics=q['values']['metrics']
+    for key in ('B3','ridge_outer_vessel_density'):
+        metrics[key]['value']=0.
+    metrics['ridge_area_ratio_fov'].update(value=None,status='unavailable',reason='<script>Ridge 为空</script>')
+    r=report_from_result(report_source)
+    assert '未统计到符合条件的三度骨架节点' in render_text(r)
+    assert '未统计到血管分割前景像素' in render_text(r)
+    assert '<script>' not in render_html(r) and '&lt;script&gt;Ridge 为空&lt;/script&gt;' in render_html(r)
+    assert descriptions(r)['ridge_area_ratio_fov']['value'] is None
+    q.update(state='failed',error={'code':'quant_error','message':'原量化异常'})
+    failed=report_from_result(report_source)
+    assert all(t in render_text(failed) for t in ('计算失败','原量化异常'))
+    assert all(i['value'] is None for i in descriptions(failed).values())
 
 
-def test_shared_descriptions_survive_pdf_and_source_precision_is_preserved(report_source,tmp_path,qtbot):
+def test_signed_descriptions_flow_to_existing_export_without_changing_source_precision(report_source,tmp_path,qtbot):
     report=report_from_result(report_source)
     folder=report_exporter.export_report_bundle(report,tmp_path)
     _,text=report_exporter.pdf_text(folder/'report.pdf')
     compact=''.join(text.split())
-    for term in ('血管量化文字摘要','重合指标分项说明','整体血管覆盖方面','形态复杂性','分割连续性','指标文字规则版本'):
+    for term in ('量化指标描述','分形特征','分析模块状态与来源'):
         assert term in compact
     saved=json.loads((folder/'report.json').read_text(encoding='utf-8'))
     assert saved['feature_descriptions']==report.data['feature_descriptions']
     assert saved['features']==report.data['features']
-    assert saved['feature_descriptions']['items'][0]['value']==1.2345678901234567
+    assert descriptions(report)['vessel_area_density_fov']['value']==1.2345678901234567
 
 
 def test_oversized_reason_row_preserves_every_line_across_pages(report_source,tmp_path,qtbot):
@@ -296,8 +452,118 @@ def test_oversized_reason_row_preserves_every_line_across_pages(report_source,tm
     # A marker may wrap between pages, with the known footer/header inserted
     # between its characters in extracted text. Compare the body without them.
     text=re.sub(r'ROP-Insight\s*\|\s*研究辅助分析报告','',text)
-    text=re.sub(r'研究用途\s*-\s*非临床诊断\s*第\s*\d+\s*/\s*\d+\s*页','',text)
+    text=re.sub(r'第\s*\d+\s*/\s*\d+\s*页','',text)
     compact=''.join(text.split()).replace('指标数值/状态单位网格','')
     assert pages>3
     assert compact.count('超长原因校验')==render_text(report).count('超长原因校验')
-    assert '版本与来源追溯' in compact and report.data['source']['image']['file_sha256'] in compact
+    assert '分析模块状态与来源' in compact and report.data['source']['image']['file_sha256'] not in compact
+
+
+@pytest.mark.parametrize('interval_available', [True, False])
+def test_signed_bundle_reuses_frozen_decisions_in_every_format(signed_source, tmp_path, qtbot,
+                                                            monkeypatch, interval_available):
+    """Synthetic portable inputs exercise export with and without the original interval."""
+    if not interval_available:
+        score = signed_source['modules']['quantification']['values']['score']
+        score.update(interval_status='unavailable', interval_reason='合成用例：原区间未保存',
+                     lower=None, upper=None, ci95_width=None)
+    report = report_from_result(signed_source)
+    data = report.data
+    items = descriptions(report)
+    assert sum(item['grade'] is not None for item in items.values()) == 5
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('export reran grade evaluation')
+
+    monkeypatch.setattr(report_builder, 'describe_signed_features', forbidden)
+    monkeypatch.setattr(signed_rules, 'classify_signed_value', forbidden)
+    bundle = report_exporter.export_report_bundle(report, tmp_path)
+    summary = (bundle/'report_summary.txt').read_text(encoding='utf8')
+    detail = (bundle/'report_detail.txt').read_text(encoding='utf8')
+    html = (bundle/'report.html').read_text(encoding='utf8')
+    saved = json.loads((bundle/'report.json').read_text(encoding='utf8'))
+    _, pdf = report_exporter.pdf_text(bundle/'report.pdf')
+    compact = lambda text: ''.join(text.split())
+    extracted = compact(pdf)
+    assert saved == data
+    for key, item in items.items():
+        assert compact(item['text']) in extracted  # PDF retains the prior layout until stage two.
+        if key != 'S_median':
+            from rop_insight.services.report_template import measurement
+            row = ' | '.join((item['title'], measurement(item), item['unit'], item['grade'] or '—'))
+            assert row in summary and row in detail
+            assert item['title'] in html
+    for text in (summary, detail, html):
+        assert text.count(report_builder.CLINICAL_LIMITATION) == 1
+    assert extracted.count(compact(report_builder.CLINICAL_LIMITATION)) == 1
+    assert ('[2, 6]' in detail) is interval_available
+    if not interval_available:
+        assert '原区间未保存' in detail and '原区间未保存' in extracted
+    assert (data['score']['lower'] == 2) is interval_available
+    assert saved['source_snapshot_sha256'] == data['source_snapshot_sha256']
+
+
+@pytest.mark.parametrize('extension', ['pdf', 'txt', 'html', 'json'])
+def test_external_export_writes_only_selected_format(signed_source, tmp_path, qtbot, extension):
+    report = report_builder.with_report_case(report_from_result(signed_source), dict(
+        case_id='id', case_code='TEST<&>', eye='right', exam_date='2026-11-26'))
+    destination = tmp_path / ('result.' + extension)
+    request = dict(destination=destination, detailed=False)
+    assert report_exporter.export_report_file(report, request) == destination
+    assert list(tmp_path.iterdir()) == [destination]
+    if extension == 'json':
+        stored = json.loads(destination.read_bytes())
+        assert stored == report.data
+        assert '深圳' in str(stored['feature_descriptions']['reference'])
+    else:
+        body = report_exporter.pdf_text(destination)[1] if extension == 'pdf' else destination.read_text(encoding='utf8')
+        compact = ''.join(body.split())
+        assert ('TEST&lt;&amp;&gt;' if extension == 'html' else 'TEST<&>') in compact
+        assert '右眼' in compact and '2026-11-26' in compact
+        assert '深圳' not in body and '西京' not in body and '本研究参考样本' in body
+        assert (('综合分析' in body) == (extension != 'pdf'))
+    original = destination.read_bytes()
+    with pytest.raises(FileExistsError):
+        report_exporter.export_report_file(report, request)
+    assert destination.read_bytes() == original
+
+
+def test_external_export_failure_leaves_no_artifacts(signed_source, tmp_path, qtbot, monkeypatch):
+    report = report_from_result(signed_source)
+
+    def fail(report, path):
+        path.write_bytes(b'incomplete')
+        raise OSError('simulated failure')
+
+    monkeypatch.setattr(report_exporter, 'write_pdf', fail)
+    with pytest.raises(OSError):
+        report_exporter.export_report_file(report, dict(destination=tmp_path/'sample.pdf', detailed=True))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_structured_sections_skip_unavailable_observations_and_group_measurements(signed_source):
+    from rop_insight.services.feature_descriptions import RIDGE_FEATURES, VESSEL_FEATURES
+
+    q = signed_source['modules']['quantification']['values']
+    q['metrics']['T3'].update(value=None, status='unavailable', reason='有效血管段不足')
+    q['metrics']['ridge_area_ratio_fov'].update(value=None, status='unavailable', reason='空 Ridge')
+    set_signed_value(signed_source, 'ridge_outer_vessel_density', 0.)
+    set_signed_value(signed_source, 'B3', 0.)
+    report = report_from_result(signed_source)
+    short, detailed = [render_text(report, mode) for mode in (False, True)]
+    items = descriptions(report)
+    for text in (short, detailed):
+        vessel = text.split('【血管结构量化结果】')[1].split('【Ridge 结构量化结果】')[0]
+        ridge = text.split('【Ridge 结构量化结果】')[1].split('【连续严重程度评分】')[0]
+        for block, keys in ((vessel, VESSEL_FEATURES), (ridge, RIDGE_FEATURES)):
+            rows = [line for line in block.splitlines() if line.startswith('| ')][2:]
+            assert len(rows) == len(keys)
+            assert [row.split(' | ')[0][2:] for row in rows] == [items[key]['title'] for key in keys]
+        assert '| 血管曲率相关迂曲指标 T3 | 不可用 |' in vessel
+        assert '| Ridge 外环血管密度 | 0 |' in ridge
+        assert '| Ridge 面积比例 | 不可用 |' in ridge
+        composite = text.split('【血管与 Ridge 结构综合分析】')[1].split('【SVM 辅助分类】')[0]
+        assert '未统计到血管分割前景像素' in composite and '未统计到符合条件的三度骨架节点' in composite
+        assert '均处于研究参考中间区间' in composite
+        assert all(term not in composite for term in ('T3', '面积相当于', 'Zone', 'Plus', '严重病变', '无血管区'))
+    assert '有效血管段不足' in detailed and '有效血管段不足' not in short

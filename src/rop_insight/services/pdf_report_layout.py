@@ -3,6 +3,7 @@
 import math
 from PyQt6.QtCore import QPointF, QRectF
 from PyQt6.QtGui import QColor, QFont, QTextLayout, QTextOption
+from rop_insight.services.report_builder import TEMPLATE_VERSION
 from rop_insight.services.report_template import report_sections,number
 
 
@@ -17,7 +18,8 @@ class ReportPageLayout:
         self.muted=QFont('Microsoft YaHei',8)
         self.paragraph('ROP-Insight',self.title,'#0f766e',5)
         self.paragraph('结构化辅助分析报告',self.subtitle,'#334155',8)
-        self.paragraph('研究模型输出 - 不是临床诊断',self.body,'#7c4a12',10)
+        if report.data['template_version'] != TEMPLATE_VERSION:
+            self.paragraph('研究模型输出 - 不是临床诊断',self.body,'#7c4a12',10)
         for title,items in report_sections(report):
             if title=='量化特征（固定11项）':
                 self.ensure(85);self.section(title)
